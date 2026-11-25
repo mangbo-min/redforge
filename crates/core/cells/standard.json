@@ -1,0 +1,96 @@
+{
+  "name": "redforge-mvp",
+  "version": "0.1.0",
+  "cells": [
+    {
+      "id": "rs_not",
+      "kind": "not",
+      "inputs": ["a"],
+      "outputs": ["y"],
+      "delay": 1,
+      "footprint": [1, 1, 1],
+      "area": 1,
+      "styles": ["compact", "readable"]
+    },
+    {
+      "id": "rs_buf",
+      "kind": "buf",
+      "inputs": ["a"],
+      "outputs": ["y"],
+      "delay": 1,
+      "footprint": [1, 1, 1],
+      "area": 1,
+      "styles": ["compact", "readable"]
+    },
+    {
+      "id": "rs_and2",
+      "kind": "and2",
+      "inputs": ["a", "b"],
+      "outputs": ["y"],
+      "delay": 1,
+      "footprint": [3, 1, 1],
+      "area": 3,
+      "styles": ["compact", "readable"]
+    },
+    {
+      "id": "rs_or2",
+      "kind": "or2",
+      "inputs": ["a", "b"],
+      "outputs": ["y"],
+      "delay": 1,
+      "footprint": [3, 1, 1],
+      "area": 3,
+      "styles": ["compact", "readable"]
+    },
+    {
+      "id": "rs_xor2",
+      "kind": "xor2",
+      "inputs": ["a", "b"],
+      "outputs": ["y"],
+      "delay": 2,
+      "footprint": [5, 1, 1],
+      "area": 5,
+      "styles": ["compact", "readable"]
+    },
+    {
+      "id": "rs_nand2",
+      "kind": "nand2",
+      "inputs": ["a", "b"],
+      "outputs": ["y"],
+      "delay": 1,
+      "footprint": [3, 1, 1],
+      "area": 3,
+      "styles": ["compact"]
+    },
+    {
+      "id": "rs_nor2",
+      "kind": "nor2",
+      "inputs": ["a", "b"],
+      "outputs": ["y"],
+      "delay": 1,
+      "footprint": [3, 1, 1],
+      "area": 3,
+      "styles": ["compact"]
+    },
+    {
+      "id": "rs_mux2",
+      "kind": "mux2",
+      "inputs": ["sel", "a", "b"],
+      "outputs": ["y"],
+      "delay": 2,
+      "footprint": [5, 3, 1],
+      "area": 15,
+      "styles": ["compact", "readable"]
+    },
+    {
+      "id": "rs_dff",
+      "kind": "dff",
+      "inputs": ["d", "clk", "rst"],
+      "outputs": ["q"],
+      "delay": 1,
+      "footprint": [5, 3, 2],
+      "area": 30,
+      "styles": ["compact", "readable"]
+    }
+  ]
+}

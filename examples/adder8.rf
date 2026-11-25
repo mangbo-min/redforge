@@ -1,0 +1,12 @@
+// 示例一：8 位行波进位加法器（纯组合逻辑）
+module adder8 (
+  input  [7:0] a,
+  input  [7:0] b,
+  input        cin,
+  output [7:0] sum,
+  output       cout
+) {
+  wire [8:0] t = a + b + cin;
+  assign sum  = t[7:0];
+  assign cout = t[8];
+}

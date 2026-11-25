@@ -1,0 +1,14 @@
+[package]
+name = "redforge-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RedForge 红石 DSL 前端：词法、语法、语义、网表 IR"
+
+[lib]
+name = "redforge_core"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"

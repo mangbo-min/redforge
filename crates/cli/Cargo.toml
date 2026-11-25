@@ -1,0 +1,13 @@
+[package]
+name = "redforge-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RedForge 命令行入口"
+
+[[bin]]
+name = "redforge"
+path = "src/main.rs"
+
+[dependencies]
+redforge-core = { path = "../core" }
