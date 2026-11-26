@@ -5,17 +5,27 @@
 //!   redforge report <file.rf> [--top NAME]   输出网表统计
 //!   redforge map    <file.rf> [--top NAME]   技术映射到标准单元
 //!   redforge layout <file.rf> [--top NAME]   映射并布局布线
+//!   redforge export <file.rf> [-o OUT]       导出 .litematic / .schem 结构文件
 //!   redforge ast    <file.rf>                打印 AST（调试）
 
 use std::env;
 use std::fs;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use redforge_core::diag::Diag;
 use redforge_core::ir::Direction;
 use redforge_core::{
-    compile_source, synthesize, synthesize_layout, Layout, Level, MappedDesign, Netlist,
+    compile_source, export_litematic, export_sponge, synthesize, synthesize_layout, ExportOptions,
+    Layout, Level, MappedDesign, Netlist,
 };
+
+struct Cli {
+    cmd: String,
+    path: Option<String>,
+    top: Option<String>,
+    out: Option<String>,
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -24,7 +34,12 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let (cmd, path, top) = parse_args(&args);
+    let Cli {
+        cmd,
+        path,
+        top,
+        out,
+    } = parse_args(&args);
     let path = match path {
         Some(p) => p,
         None => {
@@ -45,6 +60,7 @@ fn main() -> ExitCode {
         "ast" | "check" | "report" | "build" => run_frontend(&cmd, &path, &src, top.as_deref()),
         "map" | "synth" => run_map(&path, &src, top.as_deref()),
         "layout" | "place" => run_layout(&path, &src, top.as_deref()),
+        "export" => run_export(&path, &src, top.as_deref(), out.as_deref()),
         other => {
             eprintln!("未知命令 `{}`", other);
             usage();
@@ -178,6 +194,81 @@ fn print_layout(lay: &Layout) {
     }
 }
 
+/// 导出：编译 → 映射 → 布局 → 结构文件。
+///
+/// 输出格式由扩展名决定：`.schem` 走 Sponge Schematic v3，
+/// 其余（默认 `.litematic`）走 Litematica。
+fn run_export(path: &str, src: &str, top: Option<&str>, out: Option<&str>) -> bool {
+    let (net, mapped, lay, bag) = synthesize_layout(src, top);
+    print_diags(path, &bag.items);
+    if bag.has_errors() {
+        return false;
+    }
+
+    let out = out.map(PathBuf::from).unwrap_or_else(|| {
+        let mut p = PathBuf::from(path);
+        p.set_extension("litematic");
+        p
+    });
+    let sponge = out
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("schem"));
+
+    let mut opts = ExportOptions::new(net.name.clone());
+    opts.description = format!(
+        "RedForge 结构示意：{} 单元 / {} 网络 / {} 层（单元为占位方块）",
+        mapped.stats.cell_count, lay.stats.net_count, lay.stats.layers
+    );
+
+    let result = if sponge {
+        export_sponge(&lay, &opts)
+    } else {
+        export_litematic(&lay, &opts)
+    };
+
+    let dims = (
+        lay.stats.size[0] + 1,
+        lay.stats.size[2] + 2,
+        lay.stats.size[1] + 1,
+    );
+
+    match result {
+        Ok(bytes) => match fs::write(&out, &bytes) {
+            Ok(()) => {
+                let format = if sponge {
+                    "Sponge v3 (.schem)"
+                } else {
+                    "Litematica (.litematic)"
+                };
+                println!("模块      : {}", net.name);
+                println!("导出格式  : {format}");
+                println!("导出文件  : {}", out.display());
+                println!("文件大小  : {} 字节", bytes.len());
+                println!(
+                    "结构尺寸  : {} x {} x {}（x, y, z）",
+                    dims.0, dims.1, dims.2
+                );
+                println!(
+                    "单元 / 网络: {} / {}",
+                    mapped.stats.cell_count, lay.stats.net_count
+                );
+                println!(
+                    "说明      : 结构可视化导出；标准单元用彩色混凝土示意，布线用按层着色的玻璃示意。"
+                );
+                true
+            }
+            Err(e) => {
+                eprintln!("无法写入 {}: {}", out.display(), e);
+                false
+            }
+        },
+        Err(e) => {
+            eprintln!("导出失败: {e}");
+            false
+        }
+    }
+}
+
 fn print_diags(path: &str, items: &[Diag]) {
     for d in items {
         let level = match d.level {
@@ -268,7 +359,7 @@ fn print_mapped_ports(mapped: &MappedDesign) {
     }
 }
 
-fn parse_args(args: &[String]) -> (String, Option<String>, Option<String>) {
+fn parse_args(args: &[String]) -> Cli {
     // 允许省略子命令：`redforge file.rf`
     let (cmd, rest) = if args[0].ends_with(".rf") || args[0].ends_with(".dsl") {
         ("report".to_string(), args)
@@ -277,10 +368,16 @@ fn parse_args(args: &[String]) -> (String, Option<String>, Option<String>) {
     };
     let mut path = None;
     let mut top = None;
+    let mut out = None;
     let mut i = 0;
     while i < rest.len() {
         if rest[i] == "--top" && i + 1 < rest.len() {
             top = Some(rest[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if (rest[i] == "-o" || rest[i] == "--out") && i + 1 < rest.len() {
+            out = Some(rest[i + 1].clone());
             i += 2;
             continue;
         }
@@ -289,7 +386,12 @@ fn parse_args(args: &[String]) -> (String, Option<String>, Option<String>) {
         }
         i += 1;
     }
-    (cmd, path, top)
+    Cli {
+        cmd,
+        path,
+        top,
+        out,
+    }
 }
 
 fn usage() {
@@ -301,6 +403,7 @@ fn usage() {
          \x20 redforge report <file.rf> [--top NAME]\n\
          \x20 redforge map    <file.rf> [--top NAME]\n\
          \x20 redforge layout <file.rf> [--top NAME]\n\
+         \x20 redforge export <file.rf> [--top NAME] [-o OUT.(litematic|schem)]\n\
          \x20 redforge ast    <file.rf>\n\
          \n\
          退出码: 0 成功 / 1 存在错误 / 2 用法或读取失败"

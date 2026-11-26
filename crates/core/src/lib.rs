@@ -1,23 +1,26 @@
 //! RedForge 核心库。
 //!
-//! 流水线：源码 → 词法 → 语法(AST) → 语义检查 → 网表 IR → 位级展开 → 标准单元映射。
-//! 本 crate 暂不包含布局、导出与仿真。
+//! 流水线：源码 → 词法 → 语法(AST) → 语义检查 → 网表 IR → 位级展开 → 标准单元映射
+//! → 布局布线 → `.litematic` / `.schem` 结构导出。仿真尚未实现。
 
 pub mod ast;
 pub mod bitblast;
 pub mod cells;
 pub mod diag;
 pub mod elaborate;
+pub mod export;
 pub mod ir;
 pub mod layout;
 pub mod lexer;
 pub mod map;
+pub mod nbt;
 pub mod parser;
 
 pub use bitblast::{blast, BitDesign};
 pub use cells::{CellDef, CellKind, Library};
 pub use diag::{Diag, DiagBag, Level, Span};
 pub use elaborate::Elaborator;
+pub use export::{export_litematic, export_sponge, ExportError, ExportOptions};
 pub use ir::Netlist;
 pub use layout::{layout, Layout, Placement, Point};
 pub use map::{map, MappedDesign};
