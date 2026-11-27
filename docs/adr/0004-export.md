@@ -46,7 +46,7 @@ NBT 字符串按 UTF-8 字节写长度，符合 Java 版规范；根标签必须
 结构 z = 布局 y
 ```
 
-- 最底层 `y=0` 铺满 `minecraft:smooth_stone`，作为可视基板并避免悬空方块；
+- 最底层 `y=0` 铺满 `minecraft:stone`，作为可视基板并避免悬空方块；
 - 单元 footprint 的 `z` 分量（高度）在此阶段终于生效，按 `(dx, dy, dz)` 填成实心块；
 - 网格尺寸为 `(size_x + 1, size_z + 2, size_y + 1)`，与 CLI 打印的 `x, y, z` 一致。
 
@@ -64,7 +64,7 @@ NBT 字符串按 UTF-8 字节写长度，符合 Java 版规范；根标签必须
 | `rs_not` … `rs_dff` | 白/浅灰/红/蓝/橙/品红/青/黄/紫混凝土 | 一种单元一种颜色 |
 | 线网 | 按层号循环取 16 色染色玻璃 | 同层同色，便于观察层压缩效果 |
 | 中继器 |  `minecraft:repeater[delay=1,facing=…]` | 仅作位置标记 |
-| 基板 |  `minecraft:smooth_stone` | |
+| 基板 |  `minecraft:stone` | |
 
 中继器 `facing` 只允许水平四向：X 轴 → `east`，Y 轴 → `south`，Z 轴兜底为 `east`；
 竖直段本身不生成中继器，只形成玻璃柱。
@@ -97,11 +97,17 @@ NBT 字符串按 UTF-8 字节写长度，符合 Java 版规范；根标签必须
 ## 验证
 
 - Rust 集成测试（`crates/core/tests/export.rs`）：元数据、调色板首项、索引范围、
-  基板完整性、`TotalBlocks` 与逐格统计一致、两种格式的确定性、非法布局拒绝导出。
-- litemapy 独立回读 `adder8.litematic`：`150×41×115`、23 个调色板项、
-  707,250 个非空气方块，基板 17,250 块。
+  基板完整性、`TotalBlocks` 与逐格统计一致、两种格式的确定性、非法布局拒绝导出；
+  并断言中继器属性完整、导出数量与布局一致（中继器必须覆盖同位置的线网方块，
+  早期使用 `set_if_empty` 会让中继器被玻璃挡住而完全不出现）。
+- litemapy 独立回读 `adder8.litematic`：`150×41×115`、25 个调色板项、
+  26,466 个非空气方块（基板 17,250 块、中继器 291 个）。
 - nbtlib 独立回读 `adder8.schem`：`Version=3`、`DataVersion=3465`、
-  Data 长度 707,250 与体积一致、调色板 23 项、逐方块计数与 `.litematic` 完全一致。
+  Data 长度 707,250 与体积一致、调色板 25 项、逐方块计数与 `.litematic` 完全一致。
+- MCHPRS 1.20.4 独立加载 `adder8.schem`：`//load` 成功，粘贴后
+  `stone` 基板与 `minecraft:repeater[delay=1,facing=east,locked=false,powered=false]`
+  均能落到正确坐标（这是发现中继器被线网覆盖、以及 `smooth_stone` 不被服务端
+  识别两个问题的来源）。
 
 ## 理由
 

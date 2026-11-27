@@ -251,14 +251,14 @@ fn wire_block(layer: u32) -> BlockState {
 }
 
 /// 把布局映射为体素网格。坐标变换：布局 `(x, y, z)` → 结构 `(x, z + 1, y)`，
-/// 在最底层加一层平滑石头作为视觉基板。
+/// 在最底层加一层石头作为视觉基板（stone 比 smooth_stone 的工具兼容性更广）。
 fn build_grid(layout: &Layout) -> VoxelGrid {
     let sx = layout.stats.size[0].max(1) + 1;
     let sz = layout.stats.size[1].max(1) + 1;
     let sy = layout.stats.size[2].max(1) + 2;
     let mut grid = VoxelGrid::new(sx, sy, sz);
 
-    let floor = BlockState::new("minecraft:smooth_stone");
+    let floor = BlockState::new("minecraft:stone");
     for x in 0..sx {
         for z in 0..sz {
             grid.set(x, 0, z, floor.clone());
@@ -286,7 +286,8 @@ fn build_grid(layout: &Layout) -> VoxelGrid {
             }
         }
         for r in &net.repeaters {
-            grid.set_if_empty(
+            // 中继器必须覆盖同位置的线网方块，否则会永远被 set_if_empty 挡掉。
+            grid.set(
                 r.pos.x,
                 r.pos.z + 1,
                 r.pos.y,

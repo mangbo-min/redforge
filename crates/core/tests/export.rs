@@ -87,8 +87,26 @@ fn adder8_litematic_has_valid_metadata_and_palette() {
         })
         .collect();
     assert_eq!(names[0], "minecraft:air");
-    assert!(names.contains(&"minecraft:smooth_stone"));
+    assert!(names.contains(&"minecraft:stone"));
     assert!(names.iter().any(|n| n.ends_with("_concrete")));
+
+    // 中继器必须真的出现在网格里（曾经被同位置线网挡住），且属性完整。
+    let repeater_ids: Vec<usize> = names
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| **n == "minecraft:repeater")
+        .map(|(i, _)| i)
+        .collect();
+    assert!(!repeater_ids.is_empty(), "palette 缺少中继器");
+    for &id in &repeater_ids {
+        let props = get(&palette[id], "Properties");
+        for key in ["delay", "facing", "locked", "powered"] {
+            assert!(
+                matches!(get(props, key), Tag::String(_)),
+                "中继器缺少属性 {key}"
+            );
+        }
+    }
 
     let states = match get(region, "BlockStates") {
         Tag::LongArray(v) => v,
@@ -105,6 +123,7 @@ fn adder8_litematic_has_valid_metadata_and_palette() {
     // 逐项解码，确认所有索引都落在调色板内，且底层是石头基板。
     let mask = (1u64 << bits) - 1;
     let mut non_air = 0usize;
+    let mut repeater_count = 0usize;
     for i in 0..volume {
         let start = i * bits;
         let slot = start / 64;
@@ -118,6 +137,9 @@ fn adder8_litematic_has_valid_metadata_and_palette() {
         if id != 0 {
             non_air += 1;
         }
+        if repeater_ids.contains(&id) {
+            repeater_count += 1;
+        }
         if i < (sx * sz) as usize {
             // y=0 的整层。
             assert_ne!(id, 0, "基板缺块");
@@ -125,6 +147,12 @@ fn adder8_litematic_has_valid_metadata_and_palette() {
     }
     assert_eq!(as_i32(get(meta, "TotalBlocks")) as usize, non_air);
     assert!(non_air > (sx * sz) as usize);
+
+    let (_, _, lay, bag) = synthesize_layout(src, None);
+    assert!(!bag.has_errors());
+    let expected: usize = lay.nets.iter().map(|n| n.repeaters.len()).sum();
+    assert!(expected > 0);
+    assert_eq!(repeater_count, expected, "导出的中继器数量与布局不一致");
 }
 
 #[test]
@@ -224,7 +252,7 @@ fn adder8_sponge_has_valid_structure() {
     assert_eq!(ids.len(), w * h * l);
     assert!(ids.iter().all(|&id| (id as usize) < palette.len()));
 
-    // 底层（y=0）应铺满平滑石头。
+    // 底层（y=0）应铺满石头。
     let air = match palette
         .iter()
         .find(|(k, _)| k == "minecraft:air")
