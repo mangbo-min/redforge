@@ -68,7 +68,7 @@ M3-b 要求导出物在游戏内能真正工作，所以布线层必须换成物
 - 抽象 `Layout` 的层压缩结果保留给统计和可视化，不再作为最终导出路径。
 - 物理结构必须先通过 `PhysicalGrid::verify()`（支撑、形状、附着），才允许导出。
 
-## 路由器设计（下一步实现）
+## 路由器设计（单网络版本已实现）
 
 1. 在逻辑平面 `y=1` 上维护 2D 占用表：空格、单元占位、他网红石线。
 2. 每条网络从驱动点到全部汇点做树式 A\*；他网红石线不能直接踩，只能通过桥跨越。
@@ -77,6 +77,11 @@ M3-b 要求导出物在游戏内能真正工作，所以布线层必须换成物
    A\* 改走其他方向。
 4. 长直线段按 15 格替换一格红石线为中继器；替换点必须落在自由直线段上。
 5. 布线完成后统一推导形状并执行物理校验，失败则报 `E5xxx` 而不是导出坏结构。
+
+当前 `physical::route` 已实现第 1–3 点的单网络版本：状态为 `(x, z, level)`，
+`level ∈ {0,1,2}`，换层即阶梯，`level=2` 用于跨线；搜索会禁止支撑石头与
+他网红石线相邻，避免 `up` 串扰。多汇点树式布线、中继器插入与和
+`layout()` 的对接是下一步。
 
 ## 代价
 
@@ -87,7 +92,9 @@ M3-b 要求导出物在游戏内能真正工作，所以布线层必须换成物
 ## 影响
 
 - 新增 `crates/core/src/physical.rs`：方块枚举、连接形状推导、支撑/附着校验、Sponge 导出。
-- 新增 `crates/core/examples/physical_bridge.rs`，配合 harness 的 `bridge_rust` spec
-  验证「Rust 生成的结构」而不是只验证手写结构。
+- 新增 `crates/core/src/physical/route.rs`：`(x,z,level)` A\*、两阶桥、路径物化；
+  `routed_bridge_demo()` 生成的结构由 harness `bridge_routed` spec 验证。
+- 新增 `crates/core/examples/physical_bridge.rs`、`examples/routed_bridge.rs`，
+  分别验证「手写物理模型」与「路由器生成」的输出。
 - `export.rs` 抽出 `sponge_bytes`，让物理网格复用同一套 NBT 写入逻辑。
 - 现有布局测试与导出测试保持通过；M3-b 完成前，旧导出仍可用于可视化对比。

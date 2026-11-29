@@ -21,6 +21,8 @@ use std::collections::BTreeMap;
 
 use crate::export::{sponge_bytes, BlockState, ExportError, ExportOptions, VoxelGrid};
 
+pub mod route;
+
 /// 物理方块坐标；`y` 竖直向上。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockPos {
