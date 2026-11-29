@@ -15,6 +15,7 @@ pub mod lexer;
 pub mod map;
 pub mod nbt;
 pub mod parser;
+pub mod physical;
 
 pub use bitblast::{blast, BitDesign};
 pub use cells::{CellDef, CellKind, Library};

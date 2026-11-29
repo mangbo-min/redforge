@@ -68,21 +68,23 @@ impl std::fmt::Display for ExportError {
 impl std::error::Error for ExportError {}
 
 /// 一个方块状态：方块 ID 加有序属性。
+///
+/// 物理布线模块（[`crate::physical`]）也用它生成真实方块，所以对 crate 内可见。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct BlockState {
+pub(crate) struct BlockState {
     name: String,
     props: Vec<(String, String)>,
 }
 
 impl BlockState {
-    fn new(name: &str) -> Self {
+    pub(crate) fn new(name: &str) -> Self {
         Self {
             name: name.to_string(),
             props: Vec::new(),
         }
     }
 
-    fn with(name: &str, props: &[(&str, &str)]) -> Self {
+    pub(crate) fn with(name: &str, props: &[(&str, &str)]) -> Self {
         Self {
             name: name.to_string(),
             props: props
@@ -115,7 +117,7 @@ impl BlockState {
 }
 
 /// 体素网格，坐标顺序为 Litematica 约定：x 最快，其次 z，最后 y（竖直）。
-struct VoxelGrid {
+pub(crate) struct VoxelGrid {
     sx: u32,
     sy: u32,
     sz: u32,
@@ -125,7 +127,7 @@ struct VoxelGrid {
 }
 
 impl VoxelGrid {
-    fn new(sx: u32, sy: u32, sz: u32) -> Self {
+    pub(crate) fn new(sx: u32, sy: u32, sz: u32) -> Self {
         let mut grid = Self {
             sx,
             sy,
@@ -153,7 +155,7 @@ impl VoxelGrid {
         ((y * self.sz + z) * self.sx + x) as usize
     }
 
-    fn set(&mut self, x: u32, y: u32, z: u32, state: BlockState) {
+    pub(crate) fn set(&mut self, x: u32, y: u32, z: u32, state: BlockState) {
         if x >= self.sx || y >= self.sy || z >= self.sz {
             return;
         }
@@ -399,6 +401,13 @@ pub fn export_litematic(layout: &Layout, opts: &ExportOptions) -> Result<Vec<u8>
 /// 生成 Sponge Schematic v3（`.schem`）的 gzip 字节流。
 pub fn export_sponge(layout: &Layout, opts: &ExportOptions) -> Result<Vec<u8>, ExportError> {
     let grid = prepare(layout)?;
+    sponge_bytes(&grid, opts)
+}
+
+/// 把一个已经构造好的体素网格写成 Sponge v3 字节流。
+///
+/// 物理布线模块直接产出方块网格，不需要经过抽象的 [`Layout`]。
+pub(crate) fn sponge_bytes(grid: &VoxelGrid, opts: &ExportOptions) -> Result<Vec<u8>, ExportError> {
     if grid.sx > u16::MAX as u32 || grid.sy > u16::MAX as u32 || grid.sz > u16::MAX as u32 {
         return Err(ExportError::TooLarge);
     }
