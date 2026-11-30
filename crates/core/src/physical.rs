@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 
 use crate::export::{sponge_bytes, BlockState, ExportError, ExportOptions, VoxelGrid};
 
+pub mod cells;
 pub mod route;
 
 /// 物理方块坐标；`y` 竖直向上。
@@ -382,9 +383,11 @@ impl PhysicalGrid {
                     }
                 }
                 PhysicalBlock::RedstoneWallTorch { facing, .. } => {
+                    // `facing` 指向背离墙面的方向：火把在石块东面时 facing=east，
+                    // 所以依附的石块在火把的 `opposite()` 方向。
                     let (dx, dz) = facing.opposite().delta();
-                    let wall_x = pos.x as i64 - dx as i64;
-                    let wall_z = pos.z as i64 - dz as i64;
+                    let wall_x = pos.x as i64 + dx as i64;
+                    let wall_z = pos.z as i64 + dz as i64;
                     let attached = (wall_x >= 0 && wall_z >= 0)
                         .then(|| BlockPos::new(wall_x as u32, pos.y, wall_z as u32));
                     if !attached.is_some_and(|p| self.solid_at(p)) {
@@ -599,6 +602,30 @@ mod tests {
             .verify()
             .iter()
             .any(|e| matches!(e, PhysicalError::WrongDustShape { pos, .. } if *pos == BlockPos::new(8, 1, 3))));
+    }
+
+    #[test]
+    fn wall_torch_attaches_to_the_block_behind_it() {
+        let mut grid = PhysicalGrid::new();
+        grid.fill_floor(0, 6, 4);
+        // 石块在火把西侧，火把 facing=east 背离石块 —— 与原版墙火把一致。
+        grid.set(BlockPos::new(1, 1, 1), PhysicalBlock::Stone);
+        grid.set(
+            BlockPos::new(2, 1, 1),
+            PhysicalBlock::RedstoneWallTorch {
+                facing: Dir4::East,
+                lit: true,
+            },
+        );
+        assert_eq!(grid.verify(), Vec::new());
+
+        // 把石块挪到火把东侧，火把就悬空了。
+        grid.remove(BlockPos::new(1, 1, 1));
+        grid.set(BlockPos::new(3, 1, 1), PhysicalBlock::Stone);
+        assert!(grid.verify().iter().any(|e| matches!(
+            e,
+            PhysicalError::DetachedWallTorch { pos, .. } if *pos == BlockPos::new(2, 1, 1)
+        )));
     }
 
     #[test]

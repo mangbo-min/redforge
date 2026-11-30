@@ -27,10 +27,13 @@ M3-b 要求导出物在游戏内能真正工作，所以布线层必须换成物
 | 双火把过孔 | `via_up` | PASS 2/2 | 1×1 footprint、非反相、无串扰；每层约 4 格高 |
 | 两阶桥 | `bridge` | PASS 4/4 | 同层两条网络正交交叉，互不串扰，下层照常工作 |
 | Rust 物理模型 | `bridge_rust` | PASS 4/4 | `physical::bridge_demo` 导出的 `.schem` 与手写版行为一致 |
+| Rust A\* 路由器 | `bridge_routed` | PASS 4/4 | 路由器自己生成的跨线结构与手写桥行为一致 |
+| 单元组合电路 | `nand` | PASS 4/4 | 真实 `and_cell` + `not_wall` 模板经路由器连接后真值表正确 |
 
 另外确认了两个会直接影响路由器的语义：
 
 - 中继器 `facing` 是「从输出侧指向输入侧」，与直觉相反；
+- 墙火把 `facing` 指向背离依附方块的一侧：石块在火把西侧时火把写 `facing=east`；
 - 红石线必须写入真实连接形状（`none` / `side` / `up`），否则 T 形口不供电。
 
 ## 决策
@@ -80,8 +83,21 @@ M3-b 要求导出物在游戏内能真正工作，所以布线层必须换成物
 
 当前 `physical::route` 已实现第 1–3 点的单网络版本：状态为 `(x, z, level)`，
 `level ∈ {0,1,2}`，换层即阶梯，`level=2` 用于跨线；搜索会禁止支撑石头与
-他网红石线相邻，避免 `up` 串扰。多汇点树式布线、中继器插入与和
-`layout()` 的对接是下一步。
+他网红石线相邻，避免 `up` 串扰。
+
+### 单元模板与端口
+
+`physical::cells` 把 harness 验证过的结构固化为可复用模板：
+
+- `not_wall`：`dust → stone → wall_torch → dust`，输入/输出都在逻辑平面；
+- `and_cell`：两级反相 + 合并线 + 中继器，端口 `a`、`b`、`y`。
+
+模板 `stamp()` 到主网格后，其包围盒进入 `RouteOptions::blocked`，端口进入
+`RouteOptions::own`。路由器因此可以把「单元输出」当作普通网络起点，把「单元
+输入」当作终点，而不会穿过单元内部。`nand_demo` 就是 AND 输出经路由接到 NOT
+输入的最小组合电路，已由 harness `nand` spec 验证真值表。
+
+多汇点树式布线、中继器插入与和 `layout()` 的对接仍是下一步。
 
 ## 代价
 
@@ -94,7 +110,10 @@ M3-b 要求导出物在游戏内能真正工作，所以布线层必须换成物
 - 新增 `crates/core/src/physical.rs`：方块枚举、连接形状推导、支撑/附着校验、Sponge 导出。
 - 新增 `crates/core/src/physical/route.rs`：`(x,z,level)` A\*、两阶桥、路径物化；
   `routed_bridge_demo()` 生成的结构由 harness `bridge_routed` spec 验证。
-- 新增 `crates/core/examples/physical_bridge.rs`、`examples/routed_bridge.rs`，
-  分别验证「手写物理模型」与「路由器生成」的输出。
+- 新增 `crates/core/src/physical/cells.rs`：`not_wall` / `and_cell` 真实模板、端口、
+  占位包围盒，以及由路由器连接的最小组合电路 `nand_demo()`。
+- 新增 `crates/core/examples/physical_bridge.rs`、`examples/routed_bridge.rs`、
+  `examples/physical_nand.rs`，分别验证「手写物理模型」「路由器生成」「单元组合」
+  的输出。
 - `export.rs` 抽出 `sponge_bytes`，让物理网格复用同一套 NBT 写入逻辑。
 - 现有布局测试与导出测试保持通过；M3-b 完成前，旧导出仍可用于可视化对比。

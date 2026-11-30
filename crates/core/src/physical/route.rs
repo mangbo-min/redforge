@@ -17,7 +17,7 @@
 //! 网络**的同层红石线相邻。
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 
 use super::{BlockPos, PhysicalBlock, PhysicalGrid, Shape};
 
@@ -50,10 +50,18 @@ impl RouteNode {
     }
 }
 
-/// 在逻辑平面上从 `start` 搜到 `goal`，返回含两端点的路径。
-///
-/// `width` / `depth` 是搜索边界；网格外的方块视为不可用。已有的红石线、
-/// 单元占位都从 `grid` 读取，因此调用方先把单元和已布网络放进去即可。
+/// 搜索边界，以及「属于本网络」和「整列不可走」的格。
+#[derive(Debug, Clone, Copy)]
+pub struct RouteOptions<'a> {
+    pub width: u32,
+    pub depth: u32,
+    /// 已属于当前网络的水平格（端口、已布好的树）。允许路径接入。
+    pub own: &'a HashSet<(u32, u32)>,
+    /// 整列不可走（单元占位）。`own` 中的端口在逻辑平面例外。
+    pub blocked: &'a HashSet<(u32, u32)>,
+}
+
+/// 在空网格上从 `start` 搜到 `goal`，返回含两端点的路径。
 pub fn route_path(
     grid: &PhysicalGrid,
     width: u32,
@@ -61,6 +69,30 @@ pub fn route_path(
     start: (u32, u32),
     goal: (u32, u32),
 ) -> Option<Vec<RouteNode>> {
+    let own = HashSet::new();
+    let blocked = HashSet::new();
+    route_path_with(
+        grid,
+        &RouteOptions {
+            width,
+            depth,
+            own: &own,
+            blocked: &blocked,
+        },
+        start,
+        goal,
+    )
+}
+
+/// 连接已有端口/网络的版本：`own` 中的格可以在逻辑平面接入，
+/// `blocked` 中的列（单元占位）除 `own` 端口外不能走。
+pub fn route_path_with(
+    grid: &PhysicalGrid,
+    opts: &RouteOptions<'_>,
+    start: (u32, u32),
+    goal: (u32, u32),
+) -> Option<Vec<RouteNode>> {
+    let (width, depth) = (opts.width, opts.depth);
     if width == 0 || depth == 0 || start == goal {
         return None;
     }
@@ -71,9 +103,7 @@ pub fn route_path(
 
     let start_idx = index(start.0, start.1, 0);
     let goal_idx = index(goal.0, goal.1, 0);
-    if !is_free(grid, width, depth, start.0, start.1, 0)
-        || !is_free(grid, width, depth, goal.0, goal.1, 0)
-    {
+    if !is_free(grid, opts, start.0, start.1, 0) || !is_free(grid, opts, goal.0, goal.1, 0) {
         return None;
     }
 
@@ -96,7 +126,7 @@ pub fn route_path(
                 if next_level > MAX_LEVEL {
                     return;
                 }
-                if !is_free(grid, width, depth, nx, nz, next_level) {
+                if !is_free(grid, opts, nx, nz, next_level) {
                     return;
                 }
                 if plan_used(&prev, start_idx, cur, nx, nz, width) {
@@ -216,14 +246,20 @@ fn manhattan(a: (u32, u32), b: (u32, u32)) -> u32 {
 }
 
 /// 某层某格能否放红石线（含支撑与串扰检查）。
-fn is_free(grid: &PhysicalGrid, width: u32, depth: u32, x: u32, z: u32, level: u8) -> bool {
+fn is_free(grid: &PhysicalGrid, opts: &RouteOptions<'_>, x: u32, z: u32, level: u8) -> bool {
+    let (width, depth) = (opts.width, opts.depth);
     if x >= width || z >= depth || level > MAX_LEVEL {
+        return false;
+    }
+    let cell = (x, z);
+    let is_own = opts.own.contains(&cell);
+    if opts.blocked.contains(&cell) && !(is_own && level == 0) {
         return false;
     }
     let dust_y = level as u32 + 1;
     let support_y = level as u32;
     let dust = BlockPos::new(x, dust_y, z);
-    if grid.get(dust).is_some() {
+    if grid.get(dust).is_some() && !(is_own && level == 0) {
         return false;
     }
     if level == 0 {
@@ -238,14 +274,20 @@ fn is_free(grid: &PhysicalGrid, width: u32, depth: u32, x: u32, z: u32, level: u
         }
         // 支撑石头不能与**其他网络**同层红石线相邻，否则会形成 `up` 连接。
         for (nx, nz) in neighbors(x, z, width, depth) {
+            if opts.own.contains(&(nx, nz)) {
+                continue;
+            }
             let adjacent = BlockPos::new(nx, support_y, nz);
             if matches!(grid.get(adjacent), Some(PhysicalBlock::Dust { .. })) {
                 return false;
             }
         }
     }
-    // 同层红石线直接相邻即短路。
+    // 同层红石线直接相邻即短路；自己网络的格不算。
     for (nx, nz) in neighbors(x, z, width, depth) {
+        if opts.own.contains(&(nx, nz)) {
+            continue;
+        }
         let adjacent = BlockPos::new(nx, dust_y, nz);
         if matches!(grid.get(adjacent), Some(PhysicalBlock::Dust { .. })) {
             return false;
