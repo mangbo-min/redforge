@@ -180,6 +180,106 @@ pub fn place_route(grid: &mut PhysicalGrid, path: &[RouteNode]) {
     }
 }
 
+/// 从同一个驱动点布到多个汇点，形成一棵真正的树。
+///
+/// 每条新分支都在前一条分支物化之后再搜索，因此可以沿已有树干走、在任意
+/// 树干格分叉，而不会和已有路径在桥层重叠。返回每条分支的路径（方向都是
+/// 驱动点 → 汇点），`start` 必须至少在 `opts.own` 里。
+///
+/// 失败时不修改 `grid`。
+pub fn route_tree(
+    grid: &mut PhysicalGrid,
+    opts: &RouteOptions<'_>,
+    start: (u32, u32),
+    goals: &[(u32, u32)],
+) -> Option<Vec<Vec<RouteNode>>> {
+    let mut working = grid.clone();
+    let mut net: HashSet<(u32, u32)> = opts.own.clone();
+    net.insert(start);
+    let mut paths = Vec::with_capacity(goals.len());
+    for &goal in goals {
+        let sub = RouteOptions {
+            width: opts.width,
+            depth: opts.depth,
+            own: &net,
+            blocked: opts.blocked,
+        };
+        let path = route_path_with(&working, &sub, start, goal)?;
+        place_route(&mut working, &path);
+        for node in &path {
+            net.insert((node.x, node.z));
+        }
+        paths.push(path);
+    }
+    *grid = working;
+    Some(paths)
+}
+
+/// 红石线在信号耗尽前最多连续走多少格。
+pub const MAX_DUST_RUN: usize = 15;
+
+/// 在一条已经物化的路径上按 `MAX_DUST_RUN` 插入中继器。
+///
+/// 只在逻辑平面、笔直、前后都有邻居的格上替换，方向由路径顺序决定：路径是
+/// 驱动点 → 汇点，因此输入侧是 `path[i - 1]`，`facing` 指向输入侧（与原版
+/// 「从输出侧指向输入侧」一致）。已经存在的红石线中继器会计入间距，不会被
+/// 重复覆盖。返回新插入的中继器数量。
+pub fn insert_repeaters(grid: &mut PhysicalGrid, path: &[RouteNode]) -> usize {
+    let mut inserted = 0;
+    let mut since_last = 0usize;
+    for i in 1..path.len() {
+        since_last += 1;
+        let node = path[i];
+        let dust = BlockPos::new(node.x, node.dust_y(), node.z);
+        if matches!(grid.get(dust), Some(PhysicalBlock::Repeater { .. })) {
+            since_last = 0;
+            continue;
+        }
+        if since_last < MAX_DUST_RUN || i + 1 >= path.len() {
+            continue;
+        }
+        let prev = path[i - 1];
+        let next = path[i + 1];
+        if node.level != 0 || prev.level != 0 || next.level != 0 {
+            continue;
+        }
+        let incoming = (node.x as i64 - prev.x as i64, node.z as i64 - prev.z as i64);
+        let outgoing = (next.x as i64 - node.x as i64, next.z as i64 - node.z as i64);
+        if incoming.0 != outgoing.0
+            || incoming.1 != outgoing.1
+            || incoming.0.abs() + incoming.1.abs() != 1
+        {
+            continue;
+        }
+        if !matches!(grid.get(dust), Some(PhysicalBlock::Dust { .. })) {
+            continue;
+        }
+        let facing = direction(-incoming.0 as i32, -incoming.1 as i32);
+        grid.set(
+            dust,
+            PhysicalBlock::Repeater {
+                delay: 1,
+                facing,
+                locked: false,
+                powered: false,
+            },
+        );
+        since_last = 0;
+        inserted += 1;
+    }
+    inserted
+}
+
+fn direction(dx: i32, dz: i32) -> super::Dir4 {
+    match (dx, dz) {
+        (1, 0) => super::Dir4::East,
+        (-1, 0) => super::Dir4::West,
+        (0, 1) => super::Dir4::South,
+        (0, -1) => super::Dir4::North,
+        _ => unreachable!("direction must be a unit axis step"),
+    }
+}
+
 /// 用路由器生成 harness 里 `bridge` 的等价电路。
 ///
 /// 下层是沿 X 的直红石线，上层从 `(8, 2)` 布到 `(8, 16)`，必须跨过下层。
@@ -211,6 +311,53 @@ pub fn routed_bridge_demo() -> PhysicalGrid {
     place_route(&mut grid, &path);
     grid.set(BlockPos::new(8, 1, 1), Lever { powered: false });
     grid.set(BlockPos::new(8, 1, 17), RedstoneLamp { lit: false });
+
+    grid.refresh_dust_shapes();
+    grid
+}
+
+/// 一条超过信号射程的直线：路由器布线后插入中继器。
+///
+/// 拉杆在 `(1,1,4)`，灯在 `(37,1,4)`，中间 35 格红石线，至少需要两个中继器。
+pub fn long_line_demo() -> PhysicalGrid {
+    use PhysicalBlock::*;
+
+    let mut grid = PhysicalGrid::new();
+    grid.fill_floor(0, 40, 8);
+    grid.set(BlockPos::new(1, 1, 4), Lever { powered: false });
+    grid.set(BlockPos::new(37, 1, 4), RedstoneLamp { lit: false });
+
+    let path = route_path(&grid, 40, 8, (2, 4), (36, 4)).expect("long line route");
+    place_route(&mut grid, &path);
+    insert_repeaters(&mut grid, &path);
+
+    grid.refresh_dust_shapes();
+    grid
+}
+
+/// 一个驱动点带两个汇点的扇出树，两个末端各接一盏灯。
+///
+/// 分支长度控制在 15 格以内，因此这里专门验证多汇点拓扑，不掺入中继器。
+pub fn fanout_demo() -> PhysicalGrid {
+    use PhysicalBlock::*;
+
+    let mut grid = PhysicalGrid::new();
+    grid.fill_floor(0, 30, 18);
+    grid.set(BlockPos::new(1, 1, 9), Lever { powered: false });
+    grid.set(BlockPos::new(11, 1, 4), RedstoneLamp { lit: false });
+    grid.set(BlockPos::new(10, 1, 15), RedstoneLamp { lit: false });
+
+    let own = HashSet::new();
+    let blocked = HashSet::new();
+    let opts = RouteOptions {
+        width: 30,
+        depth: 18,
+        own: &own,
+        blocked: &blocked,
+    };
+    let paths =
+        route_tree(&mut grid, &opts, (2, 9), &[(10, 4), (10, 14)]).expect("fanout tree must route");
+    assert_eq!(paths.len(), 2);
 
     grid.refresh_dust_shapes();
     grid
@@ -432,6 +579,35 @@ mod tests {
             grid.get(BlockPos::new(8, 2, 10)),
             Some(PhysicalBlock::Stone)
         ));
+    }
+
+    #[test]
+    fn long_line_gets_repeaters_and_verifies() {
+        let grid = long_line_demo();
+        assert_eq!(grid.verify(), Vec::new());
+        let repeaters = grid
+            .blocks()
+            .filter(|(_, b)| matches!(b, PhysicalBlock::Repeater { .. }))
+            .count();
+        assert!(
+            repeaters >= 2,
+            "expected at least two repeaters, got {repeaters}"
+        );
+        // 每个中继器都朝向输入侧（路径由西向东，facing=west）。
+        for (pos, block) in grid.blocks() {
+            if let PhysicalBlock::Repeater { facing, .. } = block {
+                assert_eq!(*facing, super::super::Dir4::West, "at {pos:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fanout_tree_is_valid_and_shares_a_trunk() {
+        let grid = fanout_demo();
+        assert_eq!(grid.verify(), Vec::new());
+        // 两条分支在源附近共用一个格，形成 T 形口。
+        let trunk = BlockPos::new(4, 1, 9);
+        assert!(matches!(grid.get(trunk), Some(PhysicalBlock::Dust { .. })));
     }
 
     #[test]

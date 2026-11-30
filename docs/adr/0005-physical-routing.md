@@ -29,11 +29,15 @@ M3-b 要求导出物在游戏内能真正工作，所以布线层必须换成物
 | Rust 物理模型 | `bridge_rust` | PASS 4/4 | `physical::bridge_demo` 导出的 `.schem` 与手写版行为一致 |
 | Rust A\* 路由器 | `bridge_routed` | PASS 4/4 | 路由器自己生成的跨线结构与手写桥行为一致 |
 | 单元组合电路 | `nand` | PASS 4/4 | 真实 `and_cell` + `not_wall` 模板经路由器连接后真值表正确 |
+| 长线中继器 | `long_line` | PASS 2/2 | 35 格路由自动插入中继器后信号仍可达 |
+| 多汇点扇出 | `fanout` | PASS 2/2 | 一个驱动点经树式路由同时点亮两盏灯 |
 
-另外确认了两个会直接影响路由器的语义：
+另外确认了四个会直接影响路由器的语义：
 
 - 中继器 `facing` 是「从输出侧指向输入侧」，与直觉相反；
 - 墙火把 `facing` 指向背离依附方块的一侧：石块在火把西侧时火把写 `facing=east`；
+- 红石线只沿自己「指向」的方向驱动机构：南北向的线不会点亮东侧紧邻的灯，
+  因此端口和测试夹具必须落在网络延伸方向上。
 - 红石线必须写入真实连接形状（`none` / `side` / `up`），否则 T 形口不供电。
 
 ## 决策
@@ -71,7 +75,7 @@ M3-b 要求导出物在游戏内能真正工作，所以布线层必须换成物
 - 抽象 `Layout` 的层压缩结果保留给统计和可视化，不再作为最终导出路径。
 - 物理结构必须先通过 `PhysicalGrid::verify()`（支撑、形状、附着），才允许导出。
 
-## 路由器设计（单网络版本已实现）
+## 路由器设计（单网络、多汇点与中继器已实现）
 
 1. 在逻辑平面 `y=1` 上维护 2D 占用表：空格、单元占位、他网红石线。
 2. 每条网络从驱动点到全部汇点做树式 A\*；他网红石线不能直接踩，只能通过桥跨越。
@@ -81,9 +85,15 @@ M3-b 要求导出物在游戏内能真正工作，所以布线层必须换成物
 4. 长直线段按 15 格替换一格红石线为中继器；替换点必须落在自由直线段上。
 5. 布线完成后统一推导形状并执行物理校验，失败则报 `E5xxx` 而不是导出坏结构。
 
-当前 `physical::route` 已实现第 1–3 点的单网络版本：状态为 `(x, z, level)`，
+当前 `physical::route` 已实现第 1–4 点：状态为 `(x, z, level)`，
 `level ∈ {0,1,2}`，换层即阶梯，`level=2` 用于跨线；搜索会禁止支撑石头与
 他网红石线相邻，避免 `up` 串扰。
+
+- `route_tree`：逐条汇点布线，前一条分支物化并并入 `own` 后再搜下一条，因此
+  分支可以沿已有树干走、在树干任意格分叉；失败时不修改网格。
+- `insert_repeaters`：沿路径按 `MAX_DUST_RUN = 15` 插入中继器，只在逻辑平面
+  笔直格上替换，`facing` 指向输入侧；已存在的中继器计入间距。
+- `long_line_demo` 与 `fanout_demo` 分别由 harness `long_line`、`fanout` 验证。
 
 ### 单元模板与端口
 
@@ -97,7 +107,7 @@ M3-b 要求导出物在游戏内能真正工作，所以布线层必须换成物
 输入」当作终点，而不会穿过单元内部。`nand_demo` 就是 AND 输出经路由接到 NOT
 输入的最小组合电路，已由 harness `nand` spec 验证真值表。
 
-多汇点树式布线、中继器插入与和 `layout()` 的对接仍是下一步。
+与 `layout()` 的对接、以及把单元库扩到 OR/XOR/MUX/DFF，是下一步。
 
 ## 代价
 
@@ -108,12 +118,15 @@ M3-b 要求导出物在游戏内能真正工作，所以布线层必须换成物
 ## 影响
 
 - 新增 `crates/core/src/physical.rs`：方块枚举、连接形状推导、支撑/附着校验、Sponge 导出。
-- 新增 `crates/core/src/physical/route.rs`：`(x,z,level)` A\*、两阶桥、路径物化；
-  `routed_bridge_demo()` 生成的结构由 harness `bridge_routed` spec 验证。
+- 新增 `crates/core/src/physical/route.rs`：`(x,z,level)` A\*、两阶桥、路径物化、
+  `route_tree` 多汇点树、`insert_repeaters` 长线中继器；
+  `routed_bridge_demo()` / `long_line_demo()` / `fanout_demo()` 分别由 harness
+  `bridge_routed` / `long_line` / `fanout` spec 验证。
 - 新增 `crates/core/src/physical/cells.rs`：`not_wall` / `and_cell` 真实模板、端口、
   占位包围盒，以及由路由器连接的最小组合电路 `nand_demo()`。
 - 新增 `crates/core/examples/physical_bridge.rs`、`examples/routed_bridge.rs`、
-  `examples/physical_nand.rs`，分别验证「手写物理模型」「路由器生成」「单元组合」
-  的输出。
+  `examples/physical_nand.rs`、`examples/physical_long_line.rs`、
+  `examples/physical_fanout.rs`，分别验证「手写物理模型」「路由器生成」「单元组合」
+  「长线中继」「扇出树」的输出。
 - `export.rs` 抽出 `sponge_bytes`，让物理网格复用同一套 NBT 写入逻辑。
 - 现有布局测试与导出测试保持通过；M3-b 完成前，旧导出仍可用于可视化对比。
