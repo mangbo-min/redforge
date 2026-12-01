@@ -1,12 +1,15 @@
 //! 真实标准单元模板与最小电路组合。
 //!
-//! 模板直接使用 harness 验证过的结构：
+//! 模板只使用**原版语义**下可工作的结构。关键约束：红石线只能*弱*充能它指向
+//! 的方块，而墙火把只有在依附方块被**强**充能（中继器指向方块、红石线压在方块
+//! 顶上）时才会熄灭。因此每个「输入 → 石头 → 墙火把」的反相级前面都串一个
+//! 中继器，由中继器把输入方块强充能。
 //!
-//! * `not_wall`：同层墙火把非门，输入/输出都在逻辑平面；
-//! * `and_cell`：同层 AND，内部有反相器、合并线、中继器和末级反相器。
+//! MCHPRS 会把弱充能也当作强充能，所以旧模板在 harness 里能过、在原版里不能。
+//! 这些模板以原版 1.20.4 的真值表为准。
 //!
-//! 每个模板只描述单元本体，不含拉杆/灯等测试夹具。端口是逻辑平面上已经存在的
-//! 红石线格，路由器可以把自己的网络接到端口上。
+//! 每个模板只描述单元本体，不含拉杆/灯等测试夹具。端口是逻辑平面（`y=1`）上
+//! 已经存在的红石线格，路由器可以把自己的网络接到端口上。
 
 use std::collections::HashSet;
 
@@ -50,6 +53,12 @@ impl CellInstance {
             .map(|(_, p)| *p)
             .unwrap_or_else(|| panic!("cell {} has no input {name}", self.name))
     }
+
+    /// 输入端口正东一格的中继器位置。
+    pub fn input_repeater(&self, name: &str) -> (u32, u32) {
+        let (x, z) = self.input(name);
+        (x + 1, z)
+    }
 }
 
 impl CellTemplate {
@@ -62,27 +71,42 @@ impl CellTemplate {
         }
     }
 
+    /// 输入侧中继器：输入在西、输出在东。
+    ///
+    /// 原版里中继器 `facing` 是「由输出侧指向输入侧」，所以这里写 `West`。
+    fn input_repeater() -> PhysicalBlock {
+        PhysicalBlock::Repeater {
+            delay: 1,
+            facing: Dir4::West,
+            locked: false,
+            powered: false,
+        }
+    }
+
+    fn torch() -> PhysicalBlock {
+        PhysicalBlock::RedstoneWallTorch {
+            facing: Dir4::East,
+            lit: true,
+        }
+    }
+
     /// 同层墙火把非门。输入 `a`，输出 `y = NOT a`。
+    ///
+    /// 输入线 → 中继器 → 石头（强充能）→ 墙火把 → 输出线。
     pub fn not_wall() -> Self {
         use PhysicalBlock::*;
         Self {
             id: "not",
-            width: 4,
+            width: 5,
             depth: 1,
             inputs: &[("a", (0, 0))],
-            output: (3, 0),
+            output: (4, 0),
             blocks: vec![
                 (0, 0, Self::dust()),
-                (1, 0, Stone),
-                (
-                    2,
-                    0,
-                    RedstoneWallTorch {
-                        facing: Dir4::East,
-                        lit: true,
-                    },
-                ),
-                (3, 0, Self::dust()),
+                (1, 0, Self::input_repeater()),
+                (2, 0, Stone),
+                (3, 0, Self::torch()),
+                (4, 0, Self::dust()),
             ],
         }
     }
@@ -90,96 +114,67 @@ impl CellTemplate {
     /// 同层 2 输入 AND。端口 `a`、`b`，输出 `y = a AND b`。
     pub fn and_cell() -> Self {
         use PhysicalBlock::*;
-        let torch = RedstoneWallTorch {
-            facing: Dir4::East,
-            lit: true,
-        };
         Self {
             id: "and2",
-            width: 8,
+            width: 9,
             depth: 3,
             inputs: &[("a", (0, 0)), ("b", (0, 2))],
-            output: (7, 1),
+            output: (8, 1),
             blocks: vec![
-                // 两条输入支路：dust → 石头 → 墙火把（反相）。
+                // 两条输入支路：dust → 中继器 → 石头 → 墙火把（反相）。
                 (0, 0, Self::dust()),
-                (1, 0, Stone),
-                (2, 0, torch.clone()),
+                (1, 0, Self::input_repeater()),
+                (2, 0, Stone),
+                (3, 0, Self::torch()),
                 (0, 2, Self::dust()),
-                (1, 2, Stone),
-                (2, 2, torch.clone()),
-                // 反相后的两路在 x=3 合并。
-                (3, 0, Self::dust()),
-                (3, 1, Self::dust()),
-                (3, 2, Self::dust()),
+                (1, 2, Self::input_repeater()),
+                (2, 2, Stone),
+                (3, 2, Self::torch()),
+                // 反相后的两路在 x=4 合并（OR）。
+                (4, 0, Self::dust()),
+                (4, 1, Self::dust()),
+                (4, 2, Self::dust()),
                 // 合并信号经中继器整形，再进末级反相器。
-                (
-                    4,
-                    1,
-                    Repeater {
-                        delay: 1,
-                        // MC 语义：从输出侧指向输入侧。输入在西、输出在东 → west。
-                        facing: Dir4::West,
-                        locked: false,
-                        powered: false,
-                    },
-                ),
-                (5, 1, Stone),
-                (6, 1, torch.clone()),
-                (7, 1, Self::dust()),
+                (5, 1, Self::input_repeater()),
+                (6, 1, Stone),
+                (7, 1, Self::torch()),
+                (8, 1, Self::dust()),
             ],
         }
     }
 
-    /// 同层 2 输入 NAND：AND 单元输出直接并入墙火把非门。
+    /// 同层 2 输入 NAND。
     ///
-    /// 端口 `a`、`b` 在左侧，输出 `y = NOT(a AND b)` 在右侧，宽度 11。
-    /// 两个输入相隔 4 格（而不是 `and_cell` 的 2 格），给两条独立的输入
-    /// 网络留出布线通道，避免端口前的导线互相挤占。
+    /// 两路输入各经「中继器 + 墙火把」反相，反相结果在 x=4 合并：
+    /// `NOT a OR NOT b = NAND(a, b)`。合并列本身就是输出，端口在 `(5, 2)`。
+    ///
+    /// 端口 `a`、`b` 在左侧相隔 4 格，给两条输入网络留出布线通道。
     pub fn nand() -> Self {
         use PhysicalBlock::*;
-        let torch = RedstoneWallTorch {
-            facing: Dir4::East,
-            lit: true,
-        };
         Self {
             id: "nand2",
-            width: 11,
+            width: 6,
             depth: 5,
             inputs: &[("a", (0, 0)), ("b", (0, 4))],
-            output: (10, 2),
+            output: (5, 2),
             blocks: vec![
                 // 两个输入各自反相。
                 (0, 0, Self::dust()),
-                (1, 0, Stone),
-                (2, 0, torch.clone()),
+                (1, 0, Self::input_repeater()),
+                (2, 0, Stone),
+                (3, 0, Self::torch()),
                 (0, 4, Self::dust()),
-                (1, 4, Stone),
-                (2, 4, torch.clone()),
-                // 反相信号沿 x=3 合并（OR）。
-                (3, 0, Self::dust()),
-                (3, 1, Self::dust()),
-                (3, 2, Self::dust()),
-                (3, 3, Self::dust()),
-                (3, 4, Self::dust()),
-                // 合并后整形，再反相得到 AND 输出。
-                (
-                    4,
-                    2,
-                    Repeater {
-                        delay: 1,
-                        facing: Dir4::West,
-                        locked: false,
-                        powered: false,
-                    },
-                ),
-                (5, 2, Stone),
-                (6, 2, torch.clone()),
-                (7, 2, Self::dust()),
-                // 再一级墙火把非门，得到 NAND。
-                (8, 2, Stone),
-                (9, 2, torch),
-                (10, 2, Self::dust()),
+                (1, 4, Self::input_repeater()),
+                (2, 4, Stone),
+                (3, 4, Self::torch()),
+                // 反相信号沿 x=4 合并（OR），即 NAND。
+                (4, 0, Self::dust()),
+                (4, 1, Self::dust()),
+                (4, 2, Self::dust()),
+                (4, 3, Self::dust()),
+                (4, 4, Self::dust()),
+                // 输出端口单独一格，方便路由器接入。
+                (5, 2, Self::dust()),
             ],
         }
     }
@@ -214,20 +209,20 @@ impl CellTemplate {
 /// 最小组合电路：`Y = NOT(A AND B)`（NAND）。
 ///
 /// AND 单元的输出经路由器接到 NOT 单元的输入；两个输入和最终输出各加一个
-/// 测试夹具（拉杆/灯）。这也是路由器第一次连接真实单元端口。
+/// 测试夹具（拉杆/灯）。
 pub fn nand_demo() -> PhysicalGrid {
     use PhysicalBlock::*;
 
     let mut grid = PhysicalGrid::new();
-    grid.fill_floor(0, 32, 20);
+    grid.fill_floor(0, 40, 24);
 
     let and = CellTemplate::and_cell().stamp(&mut grid, (10, 10));
-    let not = CellTemplate::not_wall().stamp(&mut grid, (24, 10));
+    let not = CellTemplate::not_wall().stamp(&mut grid, (24, 11));
 
     // 测试夹具：两个输入拉杆、一个输出灯。
     grid.set(BlockPos::new(9, 1, 10), Lever { powered: false });
     grid.set(BlockPos::new(9, 1, 12), Lever { powered: false });
-    grid.set(BlockPos::new(28, 1, 10), RedstoneLamp { lit: false });
+    grid.set(BlockPos::new(29, 1, 11), RedstoneLamp { lit: false });
 
     // 单元间网络：AND 输出 → NOT 输入。两端都是已存在的红石线端口。
     let mut own = HashSet::new();
@@ -238,8 +233,8 @@ pub fn nand_demo() -> PhysicalGrid {
     blocked.extend(not.blocked_cells());
 
     let opts = RouteOptions {
-        width: 32,
-        depth: 20,
+        width: 40,
+        depth: 24,
         own: &own,
         blocked: &blocked,
     };
@@ -257,7 +252,11 @@ mod tests {
 
     #[test]
     fn templates_are_physically_valid_on_their_own() {
-        for template in [CellTemplate::not_wall(), CellTemplate::and_cell()] {
+        for template in [
+            CellTemplate::not_wall(),
+            CellTemplate::and_cell(),
+            CellTemplate::nand(),
+        ] {
             let mut grid = PhysicalGrid::new();
             grid.fill_floor(0, template.width + 2, template.depth + 2);
             template.stamp(&mut grid, (1, 1));
@@ -274,33 +273,35 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         // 单元间确实有路由生成的红石线。
         assert!(matches!(
-            grid.get(BlockPos::new(23, 1, 10)),
+            grid.get(BlockPos::new(20, 1, 11)),
             Some(PhysicalBlock::Dust { .. })
         ));
     }
 
     #[test]
-    fn nand_template_is_valid_and_has_wide_ports() {
+    fn nand_template_has_wide_ports_and_two_torches() {
         let template = CellTemplate::nand();
-        assert_eq!(template.width, 11);
+        assert_eq!(template.width, 6);
         assert_eq!(template.depth, 5);
         assert_eq!(template.inputs, &[("a", (0, 0)), ("b", (0, 4))]);
-        assert_eq!(template.output, (10, 2));
+        assert_eq!(template.output, (5, 2));
 
         let mut grid = PhysicalGrid::new();
         grid.fill_floor(0, template.width + 2, template.depth + 2);
         template.stamp(&mut grid, (1, 1));
-        grid.refresh_dust_shapes();
-        let errors = grid.verify();
-        assert!(errors.is_empty(), "nand template: {errors:?}");
+        let torches = grid
+            .blocks()
+            .filter(|(_, b)| matches!(b, PhysicalBlock::RedstoneWallTorch { .. }))
+            .count();
+        assert_eq!(torches, 2);
     }
 
     #[test]
     fn and_cell_port_coordinates() {
         let template = CellTemplate::and_cell();
         assert_eq!(template.inputs, &[("a", (0, 0)), ("b", (0, 2))]);
-        assert_eq!(template.output, (7, 1));
-        assert_eq!(template.width, 8);
+        assert_eq!(template.output, (8, 1));
+        assert_eq!(template.width, 9);
         assert_eq!(template.depth, 3);
     }
 }

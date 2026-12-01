@@ -103,7 +103,12 @@ pub fn route_path_with(
 
     let start_idx = index(start.0, start.1, 0);
     let goal_idx = index(goal.0, goal.1, 0);
-    if !is_free(grid, opts, start.0, start.1, 0) || !is_free(grid, opts, goal.0, goal.1, 0) {
+    // 端口本身可能紧贴同一单元内部的红石线（例如 NAND 的合并列），这属于
+    // 单元内部网络，不应该在端口检查里被当成「外来线」。真正的外来线由 BFS
+    // 的逐步 `is_free` 检查挡住。
+    if !is_cell_available(grid, opts, start.0, start.1, 0)
+        || !is_cell_available(grid, opts, goal.0, goal.1, 0)
+    {
         return None;
     }
 
@@ -428,6 +433,35 @@ fn manhattan(a: (u32, u32), b: (u32, u32)) -> u32 {
 
 /// 某层某格能否放红石线（含支撑与串扰检查）。
 fn is_free(grid: &PhysicalGrid, opts: &RouteOptions<'_>, x: u32, z: u32, level: u8) -> bool {
+    if !is_cell_available(grid, opts, x, z, level) {
+        return false;
+    }
+    let (width, depth) = (opts.width, opts.depth);
+    let dust_y = level as u32 + 1;
+    // 同层红石线直接相邻即短路；自己网络的格不算。
+    for (nx, nz) in neighbors(x, z, width, depth) {
+        if opts.own.contains(&(nx, nz)) {
+            continue;
+        }
+        let adjacent = BlockPos::new(nx, dust_y, nz);
+        if matches!(grid.get(adjacent), Some(PhysicalBlock::Dust { .. })) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 不考虑「相邻同层红石线」的可用性检查。
+///
+/// 端口本身允许紧贴同一单元内部的红石线（例如合并列），所以起终点先用这个
+/// 更宽松的版本检查；路径中间的每一步仍然走 [`is_free`]。
+fn is_cell_available(
+    grid: &PhysicalGrid,
+    opts: &RouteOptions<'_>,
+    x: u32,
+    z: u32,
+    level: u8,
+) -> bool {
     let (width, depth) = (opts.width, opts.depth);
     if x >= width || z >= depth || level > MAX_LEVEL {
         return false;
@@ -446,6 +480,14 @@ fn is_free(grid: &PhysicalGrid, opts: &RouteOptions<'_>, x: u32, z: u32, level: 
     // 地板可以在布线完成后用 `PhysicalGrid::support_floor()` 统一补，
     // 因此搜索阶段不要求 y=0 已有石头；最终 `verify()` 仍会兜底。
     if level > 0 {
+        // 桥面不能从红石灯正上方经过：桥的支撑石（y=2）被上层红石线弱充能后
+        // 会把正下方的红石灯点亮，造成输出恒为 1。原版实测如此。
+        if matches!(
+            grid.get(BlockPos::new(x, 1, z)),
+            Some(PhysicalBlock::RedstoneLamp { .. })
+        ) {
+            return false;
+        }
         let support = BlockPos::new(x, support_y, z);
         if grid.get(support).is_some() {
             return false;
@@ -459,16 +501,6 @@ fn is_free(grid: &PhysicalGrid, opts: &RouteOptions<'_>, x: u32, z: u32, level: 
             if matches!(grid.get(adjacent), Some(PhysicalBlock::Dust { .. })) {
                 return false;
             }
-        }
-    }
-    // 同层红石线直接相邻即短路；自己网络的格不算。
-    for (nx, nz) in neighbors(x, z, width, depth) {
-        if opts.own.contains(&(nx, nz)) {
-            continue;
-        }
-        let adjacent = BlockPos::new(nx, dust_y, nz);
-        if matches!(grid.get(adjacent), Some(PhysicalBlock::Dust { .. })) {
-            return false;
         }
     }
     true

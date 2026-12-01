@@ -305,6 +305,34 @@ impl PhysicalGrid {
         self.blocks.get(&pos).is_some_and(PhysicalBlock::is_solid)
     }
 
+    /// 红石线是否朝 `dir` 方向与相邻方块建立「侧面」连接。
+    ///
+    /// 原版 `RedStoneWireBlock#getConnection` 的规则：
+    ///
+    /// * 相邻红石线：连接；
+    /// * 中继器 / 比较器：只沿它们的朝向轴连接（背面进、正面出），侧面不连；
+    /// * 拉杆、红石火把、墙火把、红石灯、红石块等：连接。
+    ///
+    /// 形状只影响红石线的外观与线对线的连接；但导出时必须写出真实形状，
+    /// 否则粘贴后（尤其是 MCHPRS）可能沿用错误状态。
+    fn connects_sideways(&self, next: BlockPos, dir: Dir4) -> bool {
+        match self.blocks.get(&next) {
+            Some(PhysicalBlock::Dust { .. })
+            | Some(PhysicalBlock::Lever { .. })
+            | Some(PhysicalBlock::RedstoneTorch { .. })
+            | Some(PhysicalBlock::RedstoneWallTorch { .. })
+            | Some(PhysicalBlock::RedstoneLamp { .. })
+            | Some(PhysicalBlock::RedstoneBlock) => true,
+            Some(PhysicalBlock::Repeater { facing, .. }) => {
+                let (fdx, fdz) = facing.delta();
+                let (dx, dz) = dir.delta();
+                // 中继器的朝向轴与线的方向平行时才连接（背/正面）。
+                (fdx != 0 && dx != 0) || (fdz != 0 && dz != 0)
+            }
+            _ => false,
+        }
+    }
+
     /// 按邻居推导一格红石线应有的四向形状。
     fn expected_shapes(&self, pos: BlockPos) -> [Shape; 4] {
         use Dir4::*;
@@ -313,7 +341,7 @@ impl PhysicalGrid {
             let Some(next) = self.neighbor(pos, dir) else {
                 continue;
             };
-            if self.dust_at(next) {
+            if self.connects_sideways(next, dir) {
                 out[slot] = Shape::Side;
                 continue;
             }
@@ -558,10 +586,10 @@ mod tests {
     #[test]
     fn bridge_demo_has_the_validated_shapes() {
         let grid = bridge_demo();
-        // 上桥第一阶：低线朝南接高一层的线。
+        // 上桥第一阶：低线朝南接高一层的线；北侧拉杆建立侧面连接。
         assert_eq!(
             dust(&grid, 8, 1, 3),
-            (Shape::None, Shape::None, Shape::Up, Shape::None)
+            (Shape::None, Shape::Side, Shape::Up, Shape::None)
         );
         // 上桥第二阶。
         assert_eq!(
@@ -578,10 +606,10 @@ mod tests {
             dust(&grid, 8, 2, 15),
             (Shape::None, Shape::Up, Shape::None, Shape::None)
         );
-        // 下桥第二阶。
+        // 下桥第二阶：朝北接高一层的线；南侧红石灯建立侧面连接。
         assert_eq!(
             dust(&grid, 8, 1, 16),
-            (Shape::None, Shape::Up, Shape::None, Shape::None)
+            (Shape::None, Shape::Up, Shape::Side, Shape::None)
         );
     }
 

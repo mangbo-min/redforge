@@ -157,9 +157,11 @@ pub fn full_adder_demo() -> PhysicalGrid {
         grid.set(BlockPos::new(src.0, 1, src.1), dust());
     }
 
-    // 输出灯：与末端红石线同轴（红石线只沿指向驱动机构）。
-    grid.set(BlockPos::new(216, 1, 32), RedstoneLamp { lit: false });
-    grid.set(BlockPos::new(96, 1, 72), RedstoneLamp { lit: false });
+    // 输出灯：紧贴单元输出端口（红石线只沿指向驱动机构）。
+    let (sx, sz) = sum.output();
+    let (cx, cz) = cout.output();
+    grid.set(BlockPos::new(sx + 1, 1, sz), RedstoneLamp { lit: false });
+    grid.set(BlockPos::new(cx + 1, 1, cz), RedstoneLamp { lit: false });
 
     // 输入网络。
     route_net(&mut grid, &blocked, a_src, &[n1.input("a"), n2.input("a")]);
@@ -213,13 +215,29 @@ mod tests {
     }
 
     #[test]
+    fn no_bridge_crosses_above_output_lamps() {
+        let grid = full_adder_demo();
+        for (pos, block) in grid.blocks() {
+            if !matches!(block, PhysicalBlock::RedstoneLamp { .. }) {
+                continue;
+            }
+            for y in [pos.y + 1, pos.y + 2] {
+                assert!(
+                    grid.get(BlockPos::new(pos.x, y, pos.z)).is_none(),
+                    "lamp at {pos:?} has a block at y={y} above it (weak power would light it)"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn full_adder_uses_nine_nand_cells() {
         let grid = full_adder_demo();
         let torches = grid
             .blocks()
             .filter(|(_, b)| matches!(b, PhysicalBlock::RedstoneWallTorch { .. }))
             .count();
-        // 每个 NAND = 2 个输入反相 + AND 末级反相 + NOT 一级，共 4 个墙火把。
-        assert_eq!(torches, 9 * 4);
+        // 每个 NAND = 两个输入反相器（NOT a OR NOT b），共 2 个墙火把。
+        assert_eq!(torches, 9 * 2);
     }
 }
