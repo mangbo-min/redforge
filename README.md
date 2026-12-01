@@ -2,36 +2,49 @@
 
 红石专用 DSL 的一站式开发工具。目标是把逻辑代码直接编译为可在 Minecraft 中使用的红石电路结构。
 
-> 当前状态：**M3-a 结构导出（完成）**。已完成词法、语法、语义检查、网表 IR、
-> 位级展开、标准单元库、技术映射、层次化布局与三维网格布线，以及 `.litematic` /
-> `.schem` 结构导出。当前导出是**结构可视化**（单元为彩色占位方块），
-> 真实红石单元与合法换层留待 M3-b。
+> 当前状态：**M3-b 真实红石（完成）**。DSL 前端、位级展开、标准单元映射、
+> 物理布线，以及 `.litematic` / `.schem` 导出均已打通。9 个真实 NAND 单元组成的
+> 1 位全加器在**官方 Minecraft 1.20.4 服务端**上 8/8 输入组合全部正确，
+> MCHPRS 快速回归 15/15 符合预期。
+>
+> 边界：当前物理验收只覆盖**组合逻辑的 1 位全加器**；`redforge export` 仍输出
+> 结构可视化，真实红石导出走 `redforge-core` 的 examples / API，CLI 集成是下一步。
 
 ## 目录结构
 
 ```
 redforge/
 ├── crates/
-│   ├── core/           DSL 前端 + 技术映射
+│   ├── core/           DSL 前端 + 技术映射 + 物理布线
 │   │   ├── src/lexer.rs
 │   │   ├── src/parser.rs
 │   │   ├── src/ast.rs
 │   │   ├── src/elaborate.rs
 │   │   ├── src/ir.rs
-│   │   ├── src/bitblast.rs   字级 → 位级展开
-│   │   ├── src/cells.rs      标准单元库模型与加载
-│   │   ├── src/map.rs        位级门 → 标准单元
-│   │   ├── src/layout.rs     层次化布局、三维网格布线
-│   │   ├── src/nbt.rs        自研 NBT 读写
-│   │   ├── src/export.rs     `.litematic` / `.schem` 导出
-│   │   └── cells/standard.json  内置 MVP 单元库
+│   │   ├── src/bitblast.rs        字级 → 位级展开
+│   │   ├── src/cells.rs           标准单元库模型与加载
+│   │   ├── src/map.rs             位级门 → 标准单元
+│   │   ├── src/layout.rs          层次化布局、三维网格布线（结构可视化）
+│   │   ├── src/physical.rs        真实红石物理网格、方块规则、verify()
+│   │   ├── src/physical/cells.rs  可复用真实红石单元模板
+│   │   ├── src/physical/route.rs  A* 布线、桥/阶梯、中继器插入
+│   │   ├── src/physical/adder.rs  9 门全加器验收电路
+│   │   ├── src/nbt.rs             自研 NBT 读写
+│   │   └── src/export.rs          `.litematic` / `.schem` 导出
 │   └── cli/            命令行入口 `redforge`
 ├── examples/           可运行的 DSL 示例
 │   ├── adder8.rf       8 位行波进位加法器（组合）
 │   ├── seven_seg.rf    七段数码管译码（组合 always + case）
 │   └── password_lock.rf 序列密码锁（时序 + 异步复位）
-└── docs/adr/           架构决策记录
+├── docs/
+│   ├── adr/            架构决策记录（含 ADR-0005 物理布线）
+│   ├── technical-report-m3b.md    M3-b 技术报告
+│   └── announcement-v0.2.0-m3b.md 发布说明
+└── .github/workflows/  CI：fmt → clippy → test
 ```
+
+配套的 `redstone-harness` 是独立仓库：用 MCHPRS 和官方 1.20.4 服务端验证
+导出的 `.schem` 是否真的能工作。
 
 ## 快速开始
 
@@ -56,9 +69,50 @@ cargo run -p redforge-cli -- ast    examples/adder8.rf
 内置单元库（`crates/core/cells/standard.json`）包含 9 个 MVP 单元：
 `not` / `buf` / `and2` / `or2` / `xor2` / `nand2` / `nor2` / `mux2` / `dff`。
 
-## 导出说明
+## 真实红石导出（M3-b）
 
-`export` 当前输出的是**结构可视化**文件，不是可运行的红石电路：
+M3-b 新增了一层独立于“结构可视化”的物理模型：
+
+- 逻辑平面在 `y=1`，石头地板在 `y=0`；每段红石线都有实心支撑。
+- 换层只用双向、非反相的阶梯；同层交叉用两阶桥（跨线爬到 `y=3`）。
+- 长线和桥段每 10 格自动插入中继器，避免信号衰减。
+- 单元输入从西侧接入：端口西侧预埋 stub，`route_tree` 以 stub 为终点。
+- 每个反相级都是 `dust → repeater → stone → wall_torch`，由中继器强充能石头，
+  原版才会熄灭火把。
+
+当前可导出的验收电路：
+
+```powershell
+# 9 个真实 NAND 单元组成的 1 位全加器
+cargo run -p redforge-core --example physical_full_adder -- ..\redstone-harness\schems\full_adder.schem
+
+# 单个 NAND 单元
+cargo run -p redforge-core --example physical_nand_cell -- ..\redstone-harness\schems\nand_cell.schem
+
+# 布线原语
+cargo run -p redforge-core --example physical_bridge   -- ..\redstone-harness\schems\bridge_rust.schem
+cargo run -p redforge-core --example routed_bridge    -- ..\redstone-harness\schems\routed_bridge.schem
+cargo run -p redforge-core --example physical_nand     -- ..\redstone-harness\schems\nand.schem
+cargo run -p redforge-core --example physical_long_line -- ..\redstone-harness\schems\long_line.schem
+cargo run -p redforge-core --example physical_fanout   -- ..\redstone-harness\schems\fanout.schem
+```
+
+全加器导出为 **2072 个方块、212×4×77**。验证结果：
+
+| 验证 | 范围 | 结果 |
+| --- | --- | --- |
+| 官方 1.20.4 服务端 | 全加器 8 种输入组合 | **8/8** |
+| 官方 1.20.4 服务端 | NAND 单元 4 种输入组合 | **4/4** |
+| 官方 1.20.4 服务端 | QC / 更新顺序 / 0-tick / 烧毁 / 锁存 | **16/16** |
+| MCHPRS v0.5.3 | 15 个 spec（13 正例 + 2 负例） | **15/15 符合预期** |
+
+细节见 [技术报告](docs/technical-report-m3b.md) 与
+[ADR-0005](docs/adr/0005-physical-routing.md)。
+
+## 结构可视化导出（M3-a，保留）
+
+`redforge export` 当前输出的是**结构可视化**文件，用来看布局、层数、密度和拓扑，
+不是可运行的红石电路：
 
 | 对象 | 方块 |
 | --- | --- |
@@ -88,9 +142,11 @@ cargo run -p redforge-cli -- ast    examples/adder8.rf
 | `@redstone(...)` 属性解析 | ✅（尚未参与布局） |
 | 位级展开（加法 / 比较 / 移位 / ≤16 位乘法） | ✅ |
 | 标准单元库加载（JSON）与技术映射 | ✅ |
-| 层次化布局 + 三维网格布线（独占层 + 层压缩） | ✅ |
-| `.litematic` / `.schem` 结构导出 | ✅（结构示意，M3-b 换真实红石单元） |
-| `cell` 标准单元实例化 | ⏳ 后续（映射已支持内部生成） |
+| 层次化布局 + 三维网格布线（结构可视化） | ✅ |
+| 真实红石物理布线（支撑 / 阶梯 / 桥 / 中继器） | ✅（当前验收：1 位全加器） |
+| 物理导出的 CLI 集成 | ⏳ 下一步 |
+| 时序单元的真实红石布线 | ⏳ M3-c |
+| `cell` 标准单元实例化 | ⏳ 后续 |
 | `for` 循环 / 函数调用 | ⏳ 后续 |
 | 多模块层次化实例化 | ⏳ 后续 |
 
@@ -105,6 +161,18 @@ M2-c 新增：`E5004` 布线冲突或引脚未被网络覆盖、`E5005` 找不�
 
 CI 执行：`cargo fmt --check` → `cargo clippy -D warnings` → `cargo test`。
 
+`redstone-harness` 另有两层验证：
+
+```powershell
+# MCHPRS 快速回归（含 2 个负例，防止“只会 PASS”的假 harness）
+node run_all.js
+
+# 官方 1.20.4 最终裁决
+node vanilla\run_vanilla_spec.js specs\full_adder.json
+node vanilla\run_vanilla_spec.js specs\nand_cell.json
+node vanilla\features.js
+```
+
 ## 路线图
 
 - [x] M1-a 词法 / 语法 / AST
@@ -115,9 +183,19 @@ CI 执行：`cargo fmt --check` → `cargo clippy -D warnings` → `cargo test`�
 - [x] M2-b 位级展开与技术映射
 - [x] M2-c 模板化布局与规则布线
 - [x] M3-a `.litematic` / `.schem` 结构可视化导出
-- [ ] M3-b 真实红石单元模板与合法换层规则
-- [ ] M4 事件驱动仿真与波形
+- [x] M3-b 真实红石单元模板与合法换层规则
+- [ ] M3-c 扩展单元库（XOR / MUX / DFF）、时序电路、时钟与复位网络
+- [ ] M4 仓库内事件驱动仿真与波形
+- [ ] M5 MCP Server + AI 集成：把编译、映射、布局、验证、导出、harness
+      暴露为 MCP 工具，让 AI 能写 DSL、读诊断、跑原版验收并自动修复
 
 ## 设计文档
 
-完整方案书见桌面 `红石专用代码编辑器开发方案书_v1.0.docx`。
+- [M3-b 技术报告](docs/technical-report-m3b.md)
+- [v0.2.0-m3b 发布说明](docs/announcement-v0.2.0-m3b.md)
+- [架构决策记录](docs/adr/)
+- 完整方案书见桌面 `红石专用代码编辑器开发方案书_v1.0.docx`
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。项目由 **AI 辅助建设**。
