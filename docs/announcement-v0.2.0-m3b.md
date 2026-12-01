@@ -221,7 +221,10 @@ AI 才有可依靠的反馈回路。
 - **用真实电路反馈**：拿自己的 DSL 描述去跑，尤其是组合逻辑之外的场景，最有价值。
 - **贡献 harness 负例**：一个能稳定复现“错误应当被判错”的负例，比十个正例更能守住质量。
 
-项目地址：**GitHub 仓库（发布时填写）**。
+项目地址：
+
+- 编译器：[mangbo-min/redforge](https://github.com/mangbo-min/redforge)
+- 验收工具：[mangbo-min/redstone-harness](https://github.com/mangbo-min/redstone-harness)
 
 ---
 

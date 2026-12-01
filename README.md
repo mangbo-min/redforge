@@ -43,8 +43,8 @@ redforge/
 └── .github/workflows/  CI：fmt → clippy → test
 ```
 
-配套的 `redstone-harness` 是独立仓库：用 MCHPRS 和官方 1.20.4 服务端验证
-导出的 `.schem` 是否真的能工作。
+配套的 [redstone-harness](https://github.com/mangbo-min/redstone-harness) 是独立仓库：
+用 MCHPRS 和官方 1.20.4 服务端验证导出的 `.schem` 是否真的能工作。
 
 ## 快速开始
 
