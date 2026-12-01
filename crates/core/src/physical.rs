@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 
 use crate::export::{sponge_bytes, BlockState, ExportError, ExportOptions, VoxelGrid};
 
+pub mod adder;
 pub mod cells;
 pub mod route;
 
@@ -266,6 +267,23 @@ impl PhysicalGrid {
             for z in 0..depth {
                 self.set(BlockPos::new(x, y, z), PhysicalBlock::Stone);
             }
+        }
+    }
+
+    /// 只在逻辑平面已有方块的正下方补石头，避免导出整块大地板。
+    ///
+    /// 布线时可以没有地板，完成后再调用一次；`verify()` 仍然会检查每一格
+    /// 红石线是否真的有支撑。
+    pub fn support_floor(&mut self) {
+        let columns: Vec<_> = self
+            .blocks
+            .keys()
+            .filter(|p| p.y == 1)
+            .map(|p| (p.x, p.z))
+            .collect();
+        for (x, z) in columns {
+            let floor = BlockPos::new(x, 0, z);
+            self.blocks.entry(floor).or_insert(PhysicalBlock::Stone);
         }
     }
 

@@ -31,14 +31,20 @@ M3-b 要求导出物在游戏内能真正工作，所以布线层必须换成物
 | 单元组合电路 | `nand` | PASS 4/4 | 真实 `and_cell` + `not_wall` 模板经路由器连接后真值表正确 |
 | 长线中继器 | `long_line` | PASS 2/2 | 35 格路由自动插入中继器后信号仍可达 |
 | 多汇点扇出 | `fanout` | PASS 2/2 | 一个驱动点经树式路由同时点亮两盏灯 |
+| NAND 单元模板 | `nand_cell` | PASS 4/4 | 宽 11、深 5 的 `CellTemplate::nand()` 自身真值表正确 |
+| 9 门全加器 | `full_adder` | PASS 8/8 | 9 个真实 NAND + 多网络布线，完整真值表正确 |
 
-另外确认了四个会直接影响路由器的语义：
+另外确认了五个会直接影响路由器的语义：
 
 - 中继器 `facing` 是「从输出侧指向输入侧」，与直觉相反；
 - 墙火把 `facing` 指向背离依附方块的一侧：石块在火把西侧时火把写 `facing=east`；
 - 红石线只沿自己「指向」的方向驱动机构：南北向的线不会点亮东侧紧邻的灯，
   因此端口和测试夹具必须落在网络延伸方向上。
 - 红石线必须写入真实连接形状（`none` / `side` / `up`），否则 T 形口不供电。
+- **红石线给相邻实心块供电同样与方向有关**：只有信号沿东西轴推进时，端口才会
+  给它东侧的方块供电；从南/北推进的线不能点亮东侧火把。端口在单元西面时，
+  必须让网络先接到端口正西的接入格（stub），再由 stub 沿东西轴推进端口。
+  这一条是全加器最初「s1 恒高」故障的根因。
 
 ## 决策
 
@@ -65,9 +71,12 @@ M3-b 要求导出物在游戏内能真正工作，所以布线层必须换成物
 
 ### 4. 中继器
 
-- 只在水平直线段插入，间距不超过 15 格；
+- 只在水平直线段插入，同一层上间距不超过 10 格；
 - 朝向按**信号流向**设置：输出侧指向输入侧；
-- 桥的爬升段、跨越段不插中继器，中继器也不能作为桥的支撑柱。
+- 中继器可以放在桥层：桥的每格红石线下方已有支撑石头，因此长桥段也能中继；
+  只有楼梯（前后层不同）不插中继器；
+- 接收端（单元输入端口）必须留出余量：最后一段红石线到 stub 的格数要足够小，
+  保证端口本身仍有功率，端口才能给东侧火把的石头供电。
 
 ### 5. 数据流
 
@@ -82,7 +91,8 @@ M3-b 要求导出物在游戏内能真正工作，所以布线层必须换成物
 3. 桥的生成是局部模板：检测到待跨越格 `(x,z)` 后，向进入方向回退 2 格开始爬升，
    跨越后向前 2 格下降；若这 5 格内存在单元或他网的非跨越占用，则该交叉不可用，
    A\* 改走其他方向。
-4. 长直线段按 15 格替换一格红石线为中继器；替换点必须落在自由直线段上。
+4. 长直线段按 10 格替换一格红石线为中继器；替换点必须落在同层自由直线段上，
+   桥层同样允许；替换点沿路径计距，保证每个接收端附近都有中继器。
 5. 布线完成后统一推导形状并执行物理校验，失败则报 `E5xxx` 而不是导出坏结构。
 
 当前 `physical::route` 已实现第 1–4 点：状态为 `(x, z, level)`，
@@ -91,8 +101,8 @@ M3-b 要求导出物在游戏内能真正工作，所以布线层必须换成物
 
 - `route_tree`：逐条汇点布线，前一条分支物化并并入 `own` 后再搜下一条，因此
   分支可以沿已有树干走、在树干任意格分叉；失败时不修改网格。
-- `insert_repeaters`：沿路径按 `MAX_DUST_RUN = 15` 插入中继器，只在逻辑平面
-  笔直格上替换，`facing` 指向输入侧；已存在的中继器计入间距。
+- `insert_repeaters`：沿路径按 `MAX_DUST_RUN = 10` 插入中继器，只在同层笔直格
+  上替换，`facing` 指向输入侧；已存在的中继器计入间距，桥层也可插入。
 - `long_line_demo` 与 `fanout_demo` 分别由 harness `long_line`、`fanout` 验证。
 
 ### 单元模板与端口
@@ -100,12 +110,31 @@ M3-b 要求导出物在游戏内能真正工作，所以布线层必须换成物
 `physical::cells` 把 harness 验证过的结构固化为可复用模板：
 
 - `not_wall`：`dust → stone → wall_torch → dust`，输入/输出都在逻辑平面；
-- `and_cell`：两级反相 + 合并线 + 中继器，端口 `a`、`b`、`y`。
+- `and_cell`：两级反相 + 合并线 + 中继器，端口 `a`、`b`、`y`；
+- `nand`：宽 11、深 5，端口 `a=(0,0)`、`b=(0,4)`、输出 `(10,2)`，
+  两个输入各自反相后在 `x=3` 合并，经中继器整形、再两级反相得到 NAND。
 
 模板 `stamp()` 到主网格后，其包围盒进入 `RouteOptions::blocked`，端口进入
 `RouteOptions::own`。路由器因此可以把「单元输出」当作普通网络起点，把「单元
-输入」当作终点，而不会穿过单元内部。`nand_demo` 就是 AND 输出经路由接到 NOT
+输入」当作终点，而不会穿过单元内部。`nand_demo` 是 AND 输出经路由接到 NOT
 输入的最小组合电路，已由 harness `nand` spec 验证真值表。
+
+### 全加器（M3-b 验收电路）
+
+`physical::adder` 用 9 个 `CellTemplate::nand()` 组成 1 位全加器：
+
+```text
+n1 = NAND(a,b)      n2 = NAND(a,n1)   n3 = NAND(b,n1)
+s1 = NAND(n2,n3)    n4 = NAND(s1,cin) n5 = NAND(s1,n4)
+n6 = NAND(cin,n4)   sum = NAND(n5,n6) cout = NAND(n1,n4)
+```
+
+- 单元按逻辑层次横向排开，单元之间的多汇点网络用 `route_tree` 布线；
+- 每个输入端口先预埋一格 stub，路由以 stub 为终点，端口南北两侧设为不可走，
+  保证端口只从西侧接入；
+- 长线与桥段按 10 格插入中继器，保证端口仍有功率；
+- 导出 `schems/full_adder.schem`（2054 方块，217×4×76），harness
+  `full_adder` spec 8/8 PASS。
 
 与 `layout()` 的对接、以及把单元库扩到 OR/XOR/MUX/DFF，是下一步。
 
@@ -122,11 +151,13 @@ M3-b 要求导出物在游戏内能真正工作，所以布线层必须换成物
   `route_tree` 多汇点树、`insert_repeaters` 长线中继器；
   `routed_bridge_demo()` / `long_line_demo()` / `fanout_demo()` 分别由 harness
   `bridge_routed` / `long_line` / `fanout` spec 验证。
-- 新增 `crates/core/src/physical/cells.rs`：`not_wall` / `and_cell` 真实模板、端口、
-  占位包围盒，以及由路由器连接的最小组合电路 `nand_demo()`。
+- 新增 `crates/core/src/physical/cells.rs`：`not_wall` / `and_cell` / `nand` 真实
+  模板、端口、占位包围盒，以及由路由器连接的最小组合电路 `nand_demo()`。
+- 新增 `crates/core/src/physical/adder.rs`：9 个 NAND 组成的 1 位全加器，
+  覆盖「预埋 stub、按西侧接入端口、长线/桥段中继、多网络树式布线」的完整流程。
 - 新增 `crates/core/examples/physical_bridge.rs`、`examples/routed_bridge.rs`、
   `examples/physical_nand.rs`、`examples/physical_long_line.rs`、
-  `examples/physical_fanout.rs`，分别验证「手写物理模型」「路由器生成」「单元组合」
-  「长线中继」「扇出树」的输出。
+  `examples/physical_fanout.rs`、`examples/physical_nand_cell.rs`、
+  `examples/physical_full_adder.rs`，分别验证各层输出。
 - `export.rs` 抽出 `sponge_bytes`，让物理网格复用同一套 NBT 写入逻辑。
 - 现有布局测试与导出测试保持通过；M3-b 完成前，旧导出仍可用于可视化对比。

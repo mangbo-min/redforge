@@ -216,14 +216,19 @@ pub fn route_tree(
 }
 
 /// 红石线在信号耗尽前最多连续走多少格。
-pub const MAX_DUST_RUN: usize = 15;
+///
+/// 原版红石线最多传 15 格，但端口东侧的火把需要端口本身仍然有电（功率至少
+/// 1），所以最后一段必须留出余量。取 10 既保证每个接收端附近都有中继器，
+/// 又不会让长线插入过多中继器。
+pub const MAX_DUST_RUN: usize = 10;
 
 /// 在一条已经物化的路径上按 `MAX_DUST_RUN` 插入中继器。
 ///
-/// 只在逻辑平面、笔直、前后都有邻居的格上替换，方向由路径顺序决定：路径是
+/// 只在同一层的笔直、前后都有邻居的格上替换，方向由路径顺序决定：路径是
 /// 驱动点 → 汇点，因此输入侧是 `path[i - 1]`，`facing` 指向输入侧（与原版
-/// 「从输出侧指向输入侧」一致）。已经存在的红石线中继器会计入间距，不会被
-/// 重复覆盖。返回新插入的中继器数量。
+/// 「从输出侧指向输入侧」一致）。已经存在的中继器会计入间距，不会被重复
+/// 覆盖。与路径垂直方向相邻的红石线说明这里有分叉，那里不插中继器，否则会
+/// 切断侧向分支。返回新插入的中继器数量。
 pub fn insert_repeaters(grid: &mut PhysicalGrid, path: &[RouteNode]) -> usize {
     let mut inserted = 0;
     let mut since_last = 0usize;
@@ -240,7 +245,9 @@ pub fn insert_repeaters(grid: &mut PhysicalGrid, path: &[RouteNode]) -> usize {
         }
         let prev = path[i - 1];
         let next = path[i + 1];
-        if node.level != 0 || prev.level != 0 || next.level != 0 {
+        // 中继器可以放在任意一层：桥层的每格红石线下方都已经有支撑石头。
+        // 只要求前后都在同一层，保证这是一段水平直线（楼梯处不插）。
+        if prev.level != node.level || next.level != node.level {
             continue;
         }
         let incoming = (node.x as i64 - prev.x as i64, node.z as i64 - prev.z as i64);
@@ -252,6 +259,9 @@ pub fn insert_repeaters(grid: &mut PhysicalGrid, path: &[RouteNode]) -> usize {
             continue;
         }
         if !matches!(grid.get(dust), Some(PhysicalBlock::Dust { .. })) {
+            continue;
+        }
+        if side_branch(grid, node, incoming) {
             continue;
         }
         let facing = direction(-incoming.0 as i32, -incoming.1 as i32);
@@ -268,6 +278,30 @@ pub fn insert_repeaters(grid: &mut PhysicalGrid, path: &[RouteNode]) -> usize {
         inserted += 1;
     }
     inserted
+}
+
+/// 顺序对多条分支插入中继器；树干上的中继器会被后续分支识别并计入间距。
+pub fn insert_tree_repeaters(grid: &mut PhysicalGrid, paths: &[Vec<RouteNode>]) -> usize {
+    paths.iter().map(|path| insert_repeaters(grid, path)).sum()
+}
+
+/// 路径在 `node` 处是否有垂直方向的红石线分支。
+fn side_branch(grid: &PhysicalGrid, node: RouteNode, incoming: (i64, i64)) -> bool {
+    let perpendicular = (-incoming.1, incoming.0);
+    for sign in [-1i64, 1] {
+        let nx = node.x as i64 + sign * perpendicular.0;
+        let nz = node.z as i64 + sign * perpendicular.1;
+        if nx < 0 || nz < 0 {
+            continue;
+        }
+        if matches!(
+            grid.get(BlockPos::new(nx as u32, node.dust_y(), nz as u32)),
+            Some(PhysicalBlock::Dust { .. })
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 fn direction(dx: i32, dz: i32) -> super::Dir4 {
@@ -409,12 +443,9 @@ fn is_free(grid: &PhysicalGrid, opts: &RouteOptions<'_>, x: u32, z: u32, level: 
     if grid.get(dust).is_some() && !(is_own && level == 0) {
         return false;
     }
-    if level == 0 {
-        let floor = BlockPos::new(x, 0, z);
-        if !grid.get(floor).is_some_and(PhysicalBlock::is_solid) {
-            return false;
-        }
-    } else {
+    // 地板可以在布线完成后用 `PhysicalGrid::support_floor()` 统一补，
+    // 因此搜索阶段不要求 y=0 已有石头；最终 `verify()` 仍会兜底。
+    if level > 0 {
         let support = BlockPos::new(x, support_y, z);
         if grid.get(support).is_some() {
             return false;

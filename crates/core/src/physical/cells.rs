@@ -131,6 +131,59 @@ impl CellTemplate {
         }
     }
 
+    /// 同层 2 输入 NAND：AND 单元输出直接并入墙火把非门。
+    ///
+    /// 端口 `a`、`b` 在左侧，输出 `y = NOT(a AND b)` 在右侧，宽度 11。
+    /// 两个输入相隔 4 格（而不是 `and_cell` 的 2 格），给两条独立的输入
+    /// 网络留出布线通道，避免端口前的导线互相挤占。
+    pub fn nand() -> Self {
+        use PhysicalBlock::*;
+        let torch = RedstoneWallTorch {
+            facing: Dir4::East,
+            lit: true,
+        };
+        Self {
+            id: "nand2",
+            width: 11,
+            depth: 5,
+            inputs: &[("a", (0, 0)), ("b", (0, 4))],
+            output: (10, 2),
+            blocks: vec![
+                // 两个输入各自反相。
+                (0, 0, Self::dust()),
+                (1, 0, Stone),
+                (2, 0, torch.clone()),
+                (0, 4, Self::dust()),
+                (1, 4, Stone),
+                (2, 4, torch.clone()),
+                // 反相信号沿 x=3 合并（OR）。
+                (3, 0, Self::dust()),
+                (3, 1, Self::dust()),
+                (3, 2, Self::dust()),
+                (3, 3, Self::dust()),
+                (3, 4, Self::dust()),
+                // 合并后整形，再反相得到 AND 输出。
+                (
+                    4,
+                    2,
+                    Repeater {
+                        delay: 1,
+                        facing: Dir4::West,
+                        locked: false,
+                        powered: false,
+                    },
+                ),
+                (5, 2, Stone),
+                (6, 2, torch.clone()),
+                (7, 2, Self::dust()),
+                // 再一级墙火把非门，得到 NAND。
+                (8, 2, Stone),
+                (9, 2, torch),
+                (10, 2, Self::dust()),
+            ],
+        }
+    }
+
     /// 把模板写进主网格（`y=1`），返回带绝对坐标的实例。
     pub fn stamp(&self, grid: &mut PhysicalGrid, origin: (u32, u32)) -> CellInstance {
         for (dx, dz, block) in &self.blocks {
@@ -224,6 +277,22 @@ mod tests {
             grid.get(BlockPos::new(23, 1, 10)),
             Some(PhysicalBlock::Dust { .. })
         ));
+    }
+
+    #[test]
+    fn nand_template_is_valid_and_has_wide_ports() {
+        let template = CellTemplate::nand();
+        assert_eq!(template.width, 11);
+        assert_eq!(template.depth, 5);
+        assert_eq!(template.inputs, &[("a", (0, 0)), ("b", (0, 4))]);
+        assert_eq!(template.output, (10, 2));
+
+        let mut grid = PhysicalGrid::new();
+        grid.fill_floor(0, template.width + 2, template.depth + 2);
+        template.stamp(&mut grid, (1, 1));
+        grid.refresh_dust_shapes();
+        let errors = grid.verify();
+        assert!(errors.is_empty(), "nand template: {errors:?}");
     }
 
     #[test]
