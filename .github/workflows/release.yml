@@ -27,14 +27,14 @@ jobs:
 
           if gh release view "$tag" >/dev/null 2>&1; then
             if [ -n "$notes" ]; then
-              gh release edit "$tag" --title "$title" --notes-file "$notes"
+              gh release edit "$tag" --title "$title" --prerelease --notes-file "$notes"
             else
-              gh release edit "$tag" --title "$title"
+              gh release edit "$tag" --title "$title" --prerelease
             fi
           else
             if [ -n "$notes" ]; then
-              gh release create "$tag" --title "$title" --verify-tag --notes-file "$notes"
+              gh release create "$tag" --title "$title" --verify-tag --prerelease --notes-file "$notes"
             else
-              gh release create "$tag" --title "$title" --verify-tag --generate-notes
+              gh release create "$tag" --title "$title" --verify-tag --prerelease --generate-notes
             fi
           fi
