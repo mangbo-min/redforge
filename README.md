@@ -1,5 +1,8 @@
 # RedForge（红石工坊）
 
+[![CI](https://github.com/mangbo-min/redforge/actions/workflows/ci.yml/badge.svg)](https://github.com/mangbo-min/redforge/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 红石专用 DSL 的一站式开发工具。目标是把逻辑代码直接编译为可在 Minecraft 中使用的红石电路结构。
 
 > 当前状态：**M3-b 真实红石（完成）**。DSL 前端、位级展开、标准单元映射、
