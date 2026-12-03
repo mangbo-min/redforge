@@ -1,0 +1,9 @@
+// 三位奇偶校验（XOR 链），只保留求和位，用于隔离输出布线问题。
+module parity3 (
+  input  a,
+  input  b,
+  input  cin,
+  output y
+) {
+  assign y = a ^ b ^ cin;
+}

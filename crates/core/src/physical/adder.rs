@@ -92,11 +92,14 @@ fn route_net(
         own.insert(approach);
         goals.push(approach);
     }
+    let owned: HashSet<(u32, u32, u8)> = own.iter().map(|&(x, z)| (x, z, 0)).collect();
     let opts = RouteOptions {
         width: WIDTH,
         depth: DEPTH,
         own: &own,
+        owned: &owned,
         blocked,
+        row_penalty: &[],
     };
     let paths = route_tree(grid, &opts, source, &goals)
         .unwrap_or_else(|| panic!("failed to route net from {source:?} to {sinks:?}"));

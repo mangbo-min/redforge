@@ -1,0 +1,8 @@
+// 2 输入异或（组合逻辑），自动物理后端的小规模验证。
+module xor1 (
+  input  a,
+  input  b,
+  output y
+) {
+  assign y = a ^ b;
+}

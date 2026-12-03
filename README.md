@@ -5,13 +5,14 @@
 
 红石专用 DSL 的一站式开发工具。目标是把逻辑代码直接编译为可在 Minecraft 中使用的红石电路结构。
 
-> 当前状态：**M3-b 真实红石（完成）**。DSL 前端、位级展开、标准单元映射、
-> 物理布线，以及 `.litematic` / `.schem` 导出均已打通。9 个真实 NAND 单元组成的
-> 1 位全加器在**官方 Minecraft 1.20.4 服务端**上 8/8 输入组合全部正确，
-> MCHPRS 快速回归 15/15 符合预期。
+> 当前状态：**M3-c 组合逻辑自动生成（完成）**。DSL 前端、位级展开、NAND 降级、
+> 自动布局布线，以及 `.schem` 导出均已打通。三块完全由 DSL 生成的组合电路
+> （`xor1` / `parity3` / `full_adder`）在**官方 Minecraft 1.20.4 服务端**上
+> 4/4、8/8、8/8 全部正确，MCHPRS 快速回归 18/18 符合预期。
 >
-> 边界：当前物理验收只覆盖**组合逻辑的 1 位全加器**；`redforge export` 仍输出
-> 结构可视化，真实红石导出走 `redforge-core` 的 examples / API，CLI 集成是下一步。
+> 边界：当前物理后端只覆盖**组合逻辑**；DFF / 时序、CLI 集成与大规模性能仍是
+> 下一步。`redforge export` 仍输出结构可视化，真实红石导出走 `redforge-core`
+> 的 examples / API。
 
 ## 目录结构
 
@@ -32,17 +33,23 @@ redforge/
 │   │   ├── src/physical/cells.rs  可复用真实红石单元模板
 │   │   ├── src/physical/route.rs  A* 布线、桥/阶梯、中继器插入
 │   │   ├── src/physical/adder.rs  9 门全加器验收电路
+│   │   ├── src/physical/build.rs  DSL → NAND → 自动布局布线
 │   │   ├── src/nbt.rs             自研 NBT 读写
 │   │   └── src/export.rs          `.litematic` / `.schem` 导出
 │   └── cli/            命令行入口 `redforge`
 ├── examples/           可运行的 DSL 示例
 │   ├── adder8.rf       8 位行波进位加法器（组合）
+│   ├── xor1.rf         2 输入异或（自动生成红石）
+│   ├── parity3.rf      3 位奇偶校验（自动生成红石）
+│   ├── full_adder.rf   1 位全加器（自动生成红石）
 │   ├── seven_seg.rf    七段数码管译码（组合 always + case）
 │   └── password_lock.rf 序列密码锁（时序 + 异步复位）
 ├── docs/
 │   ├── adr/            架构决策记录（含 ADR-0005 物理布线）
 │   ├── technical-report-m3b.md    M3-b 技术报告
-│   └── announcement-v0.2.0-m3b.md 发布说明
+│   ├── announcement-v0.2.0-m3b.md M3-b 发布说明
+│   ├── technical-report-m3c.md    M3-c 技术报告
+│   └── announcement-v0.2.0-m3c.md M3-c 发布说明
 └── .github/workflows/  CI：fmt → clippy → test
 ```
 
@@ -61,6 +68,11 @@ cargo run -p redforge-cli -- layout examples/adder8.rf
 cargo run -p redforge-cli -- export examples/adder8.rf -o adder8.litematic
 cargo run -p redforge-cli -- export examples/adder8.rf -o adder8.schem
 cargo run -p redforge-cli -- ast    examples/adder8.rf
+
+# 从 DSL 直接生成真实红石 .schem 与 harness spec
+cargo run -p redforge-core --example physical_from_dsl -- examples/full_adder.rf `
+  ..\redstone-harness\schems\auto_full_adder.schem `
+  ..\redstone-harness\specs\auto_full_adder.json
 ```
 
 `report` 输出字级端口、门数、触发器数量、组合深度与门类型分布；
@@ -104,13 +116,42 @@ cargo run -p redforge-core --example physical_fanout   -- ..\redstone-harness\sc
 
 | 验证 | 范围 | 结果 |
 | --- | --- | --- |
-| 官方 1.20.4 服务端 | 全加器 8 种输入组合 | **8/8** |
+| 官方 1.20.4 服务端 | 手写全加器 8 种输入组合 | **8/8** |
+| 官方 1.20.4 服务端 | 自动生成 `xor1` / `parity3` / `full_adder` | **4/4 · 8/8 · 8/8** |
 | 官方 1.20.4 服务端 | NAND 单元 4 种输入组合 | **4/4** |
 | 官方 1.20.4 服务端 | QC / 更新顺序 / 0-tick / 烧毁 / 锁存 | **16/16** |
-| MCHPRS v0.5.3 | 15 个 spec（13 正例 + 2 负例） | **15/15 符合预期** |
+| MCHPRS v0.5.3 | 18 个 spec（16 正例 + 2 负例） | **18/18 符合预期** |
 
 细节见 [技术报告](docs/technical-report-m3b.md) 与
 [ADR-0005](docs/adr/0005-physical-routing.md)。
+
+## DSL 自动生成（M3-c）
+
+M3-c 把物理后端从“手写坐标”推进到“通用组合逻辑”：
+
+- `lower_to_nand`：`Not` / `And` / `Or` / `Xor` / `Mux` 全部降到 NAND，并做常量折叠与门复用。
+- 自动布局：每个门独占一列，按拓扑顺序排布；多组 `pitch` 配置失败后自动换更宽通道。
+- 自动布线：24 轮确定性网络顺序 + 行代价带，任一轮全部布通即接受；同一输入结果可复现。
+- 输出引线：单元端口 → 中继器（恢复满功率 15）→ 路由源；输出灯前保证直通。
+- 时序单元不静默忽略：遇到 DFF 明确报 `SequentialUnsupported`。
+
+三块验收板完全由 DSL 生成，没有手写坐标：
+
+| 电路 | 输入位 | NAND | 尺寸（X×Y×Z） | 方块数 | 官方 1.20.4 |
+| --- | --- | --- | --- | --- | --- |
+| `xor1` | 2 | 4 | 79×4×13 | 480 | **4/4** |
+| `parity3` | 3 | 8 | 143×4×14 | 1132 | **8/8** |
+| `full_adder` | 3 | 14 | 239×4×14 | 2421 | **8/8** |
+
+生成 `.schem` 与 harness spec：
+
+```powershell
+cargo run -p redforge-core --example physical_from_dsl -- examples/xor1.rf `
+  ..\redstone-harness\schems\auto_xor1.schem `
+  ..\redstone-harness\specs\auto_xor1.json
+```
+
+细节见 [M3-c 技术报告](docs/technical-report-m3c.md)。
 
 ## 结构可视化导出（M3-a，保留）
 
@@ -146,9 +187,10 @@ cargo run -p redforge-core --example physical_fanout   -- ..\redstone-harness\sc
 | 位级展开（加法 / 比较 / 移位 / ≤16 位乘法） | ✅ |
 | 标准单元库加载（JSON）与技术映射 | ✅ |
 | 层次化布局 + 三维网格布线（结构可视化） | ✅ |
-| 真实红石物理布线（支撑 / 阶梯 / 桥 / 中继器） | ✅（当前验收：1 位全加器） |
+| 真实红石物理布线（支撑 / 阶梯 / 桥 / 中继器） | ✅（组合逻辑自动生成） |
+| DSL → NAND 降级、常量折叠、门复用 | ✅（M3-c） |
 | 物理导出的 CLI 集成 | ⏳ 下一步 |
-| 时序单元的真实红石布线 | ⏳ M3-c |
+| 时序单元（DFF / 时钟 / 复位）的真实红石布线 | ⏳ M4 |
 | `cell` 标准单元实例化 | ⏳ 后续 |
 | `for` 循环 / 函数调用 | ⏳ 后续 |
 | 多模块层次化实例化 | ⏳ 后续 |
@@ -171,8 +213,11 @@ CI 执行：`cargo fmt --check` → `cargo clippy -D warnings` → `cargo test`�
 node run_all.js
 
 # 官方 1.20.4 最终裁决
-node vanilla\run_vanilla_spec.js specs\full_adder.json
-node vanilla\run_vanilla_spec.js specs\nand_cell.json
+node vanilla\run_vanilla_spec.js specs\auto_xor1.json      --base 5000,-60,5000
+node vanilla\run_vanilla_spec.js specs\auto_parity3.json   --base 6000,-60,6000
+node vanilla\run_vanilla_spec.js specs\auto_full_adder.json --base 4000,-60,4000
+node vanilla\run_vanilla_spec.js specs\full_adder.json     --base 7000,-60,7000
+node vanilla\run_vanilla_spec.js specs\nand_cell.json      --base 8000,-60,8000
 node vanilla\features.js
 ```
 
@@ -187,8 +232,8 @@ node vanilla\features.js
 - [x] M2-c 模板化布局与规则布线
 - [x] M3-a `.litematic` / `.schem` 结构可视化导出
 - [x] M3-b 真实红石单元模板与合法换层规则
-- [ ] M3-c 扩展单元库（XOR / MUX / DFF）、时序电路、时钟与复位网络
-- [ ] M4 仓库内事件驱动仿真与波形
+- [x] M3-c 组合逻辑自动生成：DSL → NAND → 自动布局布线，三块板原版验收
+- [ ] M4 时序单元（DFF / 时钟 / 复位）与仓库内事件驱动仿真 / 波形
 - [ ] M5 MCP Server + AI 集成：把编译、映射、布局、验证、导出、harness
       暴露为 MCP 工具，让 AI 能写 DSL、读诊断、跑原版验收并自动修复
 
@@ -196,6 +241,8 @@ node vanilla\features.js
 
 - [M3-b 技术报告](docs/technical-report-m3b.md)
 - [v0.2.0-m3b 发布说明](docs/announcement-v0.2.0-m3b.md)
+- [M3-c 技术报告](docs/technical-report-m3c.md)
+- [v0.2.0-m3c 发布说明](docs/announcement-v0.2.0-m3c.md)
 - [架构决策记录](docs/adr/)
 - 完整方案书见桌面 `红石专用代码编辑器开发方案书_v1.0.docx`
 

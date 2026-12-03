@@ -1,0 +1,12 @@
+// 1 位全加器（纯组合逻辑），用于自动物理后端示例。
+module full_adder (
+  input  a,
+  input  b,
+  input  cin,
+  output sum,
+  output cout
+) {
+  wire [1:0] t = {1'b0, a} + {1'b0, b} + cin;
+  assign sum  = t[0];
+  assign cout = t[1];
+}

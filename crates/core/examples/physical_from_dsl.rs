@@ -1,0 +1,212 @@
+//! 从 `.rf` DSL 自动生成**真实红石**电路，并导出 Sponge `.schem` 与 harness spec。
+//!
+//! 这是 M3-c 的端到端入口：DSL → 位级展开 → NAND 降级 → 自动布局布线 →
+//! 可粘贴的红石结构 + 真值表 spec。
+//!
+//! ```text
+//! cargo run -p redforge-core --example physical_from_dsl -- \
+//!   examples/full_adder.rf out/full_adder_auto.schem out/full_adder_auto.json
+//! ```
+//!
+//! 第三、四个参数可省略，默认写到当前目录。spec 里的拉杆/灯坐标全部来自
+//! [`Built`]，不是手写的；输入位数不超过 12 时会展开完整真值表。
+
+use std::env;
+use std::fs;
+use std::path::Path;
+
+use redforge_core::bitblast::blast;
+use redforge_core::physical::build::{build, lower_to_nand, NandNetlist};
+use redforge_core::{compile_source, ExportOptions};
+
+/// 把端口名和位号拼成 spec 里唯一的键，例如 `a[0]`、`cout`。
+fn bit_key(name: &str, bit: usize) -> String {
+    if name.contains('[') {
+        name.to_string()
+    } else {
+        format!("{name}[{bit}]")
+    }
+}
+
+fn fail(message: impl std::fmt::Display) -> ! {
+    eprintln!("error: {message}");
+    std::process::exit(1)
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let input = args
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "examples/full_adder.rf".to_string());
+    let schem_path = args
+        .get(2)
+        .cloned()
+        .unwrap_or_else(|| "full_adder_auto.schem".to_string());
+    let spec_path = args
+        .get(3)
+        .cloned()
+        .unwrap_or_else(|| "full_adder_auto.json".to_string());
+    let top = args.get(4).map(String::as_str);
+
+    let src = fs::read_to_string(&input).unwrap_or_else(|e| fail(format!("读取 {input}: {e}")));
+    let (_, net_ir, mut bag) = compile_source(&src, top);
+    if bag.has_errors() {
+        for item in &bag.items {
+            eprintln!("{item:?}");
+        }
+        fail(format!("{} 个编译错误", bag.error_count()));
+    }
+    let design = blast(&net_ir, &mut bag);
+    if bag.has_errors() {
+        for item in &bag.items {
+            eprintln!("{item:?}");
+        }
+        fail(format!("{} 个位级展开错误", bag.error_count()));
+    }
+
+    let nand = lower_to_nand(&design).unwrap_or_else(|e| fail(format!("NAND 降级失败: {e}")));
+    let built = build(&design).unwrap_or_else(|e| fail(format!("物理构建失败: {e}")));
+
+    let size = built.grid.size();
+    let blocks = built.grid.blocks().count();
+    println!(
+        "{}: {} 个输入位 -> {} 个 NAND -> {} 个输出位",
+        nand.name,
+        nand.inputs.len(),
+        nand.gates.len(),
+        nand.outputs.len()
+    );
+    if env::var_os("RF_DUMP_NET").is_some() {
+        for (i, gate) in nand.gates.iter().enumerate() {
+            println!("  g{i} = NAND({:?}, {:?})", gate.a, gate.b);
+        }
+        for (i, out) in nand.outputs.iter().enumerate() {
+            println!("  out{i} {out:?}");
+        }
+        for (i, input) in built.inputs.iter().enumerate() {
+            println!("  in{i} {input:?}");
+        }
+        for out in &built.outputs {
+            println!("  out {out:?}");
+        }
+    }
+    println!("物理尺寸: {} x {} x {}", size[0], size[1], size[2]);
+    println!("方块数  : {blocks}");
+
+    // 导出 Sponge v3 结构。
+    let mut opts = ExportOptions::new(format!("redforge_{}", nand.name));
+    opts.author = "RedForge".to_string();
+    opts.description = format!(
+        "Auto-generated from {} ({} NAND gates)",
+        input,
+        nand.gates.len()
+    );
+    // 固定时间戳，保证同样的 DSL 每次导出的字节完全一致。
+    opts.time_millis = Some(0);
+    let bytes = built
+        .grid
+        .to_sponge(&opts)
+        .unwrap_or_else(|e| fail(format!("导出 .schem 失败: {e}")));
+    if let Some(parent) = Path::new(&schem_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).unwrap_or_else(|e| fail(format!("创建目录: {e}")));
+        }
+    }
+    fs::write(&schem_path, bytes).unwrap_or_else(|e| fail(format!("写入 {schem_path}: {e}")));
+
+    // 根据 Built 的真实坐标生成 harness spec。
+    let spec = build_spec(&nand, &built, &schem_path);
+    if let Some(parent) = Path::new(&spec_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).unwrap_or_else(|e| fail(format!("创建目录: {e}")));
+        }
+    }
+    let text = serde_json::to_string_pretty(&spec).expect("spec is valid JSON");
+    fs::write(&spec_path, text).unwrap_or_else(|e| fail(format!("写入 {spec_path}: {e}")));
+
+    println!("已写出 {schem_path}");
+    println!(
+        "已写出 {spec_path}（{} 个用例）",
+        spec["cases"].as_array().map(Vec::len).unwrap_or(0)
+    );
+}
+
+/// 用构建结果的真实坐标生成 harness spec。
+fn build_spec(
+    nand: &NandNetlist,
+    built: &redforge_core::physical::build::Built,
+    schem_path: &str,
+) -> serde_json::Value {
+    use serde_json::{json, Map, Value};
+
+    let name = nand.name.clone();
+    let mut inputs = Map::new();
+    for input in &built.inputs {
+        inputs.insert(
+            bit_key(&input.name, input.bit),
+            json!({ "type": "lever", "pos": [input.lever.0, 1, input.lever.1] }),
+        );
+    }
+    let mut outputs = Map::new();
+    for output in &built.outputs {
+        outputs.insert(
+            bit_key(&output.name, output.bit),
+            json!({ "type": "lit", "pos": [output.lamp.0, 1, output.lamp.1] }),
+        );
+    }
+
+    // 输入位不超过 12 位时展开完整真值表；更大的设计只导出端口坐标。
+    let total = 1u64 << nand.inputs.len().min(20);
+    let cases: Vec<Value> = if nand.inputs.len() <= 12 {
+        (0..total)
+            .map(|value| {
+                let bits: Vec<bool> = (0..nand.inputs.len())
+                    .map(|i| value & (1 << i) != 0)
+                    .collect();
+                let outs = nand.eval(&bits);
+                let mut case_inputs = Map::new();
+                for (i, input) in nand.inputs.iter().enumerate() {
+                    case_inputs.insert(bit_key(&input.name, input.bit), json!(bits[i]));
+                }
+                let mut expect = Map::new();
+                for (i, output) in nand.outputs.iter().enumerate() {
+                    expect.insert(bit_key(&output.name, output.bit), json!(outs[i]));
+                }
+                json!({ "inputs": case_inputs, "expect": expect })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let schem_name = Path::new(schem_path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| schem_path.to_string());
+
+    json!({
+        "name": name,
+        "schematic": schem_name,
+        // MCHPRS 的默认 plot 只有约 200 格宽，自动布局很容易超出并被裁掉。
+        // 世界在 y=7 处是无限平坦地面，所以把测试点固定到远离原点的空地。
+        // `RF_SPEC_ORIGIN=x,y,z` 可覆盖；`RF_ORIGIN` 环境变量在运行时优先。
+        "origin": spec_origin(),
+        "resetEachCase": true,
+        "settleTicks": 20,
+        "advanceTicks": 600,
+        "inputs": inputs,
+        "outputs": outputs,
+        "cases": cases,
+    })
+}
+
+/// 自动电路默认的粘贴原点。远离 `/plot middle`，避免被 plot 边界裁剪。
+fn spec_origin() -> [i64; 3] {
+    let raw = env::var("RF_SPEC_ORIGIN").unwrap_or_else(|_| "1612,80,1612".to_string());
+    let mut parts = raw.split(',').map(|p| p.trim().parse::<i64>());
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(Ok(x)), Some(Ok(y)), Some(Ok(z))) => [x, y, z],
+        _ => fail(format!("RF_SPEC_ORIGIN 需要 x,y,z 三个整数，收到 {raw:?}")),
+    }
+}

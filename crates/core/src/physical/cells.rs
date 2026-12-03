@@ -232,11 +232,14 @@ pub fn nand_demo() -> PhysicalGrid {
     blocked.extend(and.blocked_cells());
     blocked.extend(not.blocked_cells());
 
+    let owned: HashSet<(u32, u32, u8)> = own.iter().map(|&(x, z)| (x, z, 0)).collect();
     let opts = RouteOptions {
         width: 40,
         depth: 24,
         own: &own,
+        owned: &owned,
         blocked: &blocked,
+        row_penalty: &[],
     };
     let path = route_path_with(&grid, &opts, and.output, not.input("a"))
         .expect("NAND inter-cell route must succeed");

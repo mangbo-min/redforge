@@ -57,8 +57,27 @@ pub struct RouteOptions<'a> {
     pub depth: u32,
     /// 已属于当前网络的水平格（端口、已布好的树）。允许路径接入。
     pub own: &'a HashSet<(u32, u32)>,
+    /// 已承载本网络红石线的具体层格 `(x, z, level)`。
+    ///
+    /// `own` 不带高度：一条网络先用高架桥跨过别的网络时，桥下方的 `(x, z)`
+    /// 也会进入 `own`，但那一格底下的红石线是别的网络的。若只按 `own` 判断
+    /// 可复用，后续分支就会在逻辑平面直接踩到别人的线上，造成短路。因此复用
+    /// 必须单独看「这一层确实属于本网络」的格。
+    pub owned: &'a HashSet<(u32, u32, u8)>,
     /// 整列不可走（单元占位）。`own` 中的端口在逻辑平面例外。
     pub blocked: &'a HashSet<(u32, u32)>,
+    /// 额外步进代价：`(z0, z1, cost)`，闭区间。用于把长线推离单元附近。
+    pub row_penalty: &'a [(u32, u32, u32)],
+}
+
+impl RouteOptions<'_> {
+    fn step_penalty(&self, z: u32) -> u32 {
+        self.row_penalty
+            .iter()
+            .filter(|(lo, hi, _)| (*lo..=*hi).contains(&z))
+            .map(|(_, _, cost)| *cost)
+            .sum()
+    }
 }
 
 /// 在空网格上从 `start` 搜到 `goal`，返回含两端点的路径。
@@ -70,6 +89,7 @@ pub fn route_path(
     goal: (u32, u32),
 ) -> Option<Vec<RouteNode>> {
     let own = HashSet::new();
+    let owned = HashSet::new();
     let blocked = HashSet::new();
     route_path_with(
         grid,
@@ -77,7 +97,9 @@ pub fn route_path(
             width,
             depth,
             own: &own,
+            owned: &owned,
             blocked: &blocked,
+            row_penalty: &[],
         },
         start,
         goal,
@@ -138,7 +160,7 @@ pub fn route_path_with(
                     return;
                 }
                 let ni = index(nx, nz, next_level);
-                let ng = g + extra;
+                let ng = g + extra + opts.step_penalty(nz);
                 if ng < dist[ni] {
                     dist[ni] = ng;
                     prev[ni] = cur;
@@ -198,91 +220,153 @@ pub fn route_tree(
     start: (u32, u32),
     goals: &[(u32, u32)],
 ) -> Option<Vec<Vec<RouteNode>>> {
+    route_tree_checked(grid, opts, start, goals).ok()
+}
+
+/// [`route_tree`] 的可诊断版本：失败时返回第一个布不通的汇点。
+pub fn route_tree_checked(
+    grid: &mut PhysicalGrid,
+    opts: &RouteOptions<'_>,
+    start: (u32, u32),
+    goals: &[(u32, u32)],
+) -> Result<Vec<Vec<RouteNode>>, (u32, u32)> {
     let mut working = grid.clone();
     let mut net: HashSet<(u32, u32)> = opts.own.clone();
     net.insert(start);
+    let mut owned: HashSet<(u32, u32, u8)> = opts.owned.clone();
+    owned.insert((start.0, start.1, 0));
     let mut paths = Vec::with_capacity(goals.len());
     for &goal in goals {
         let sub = RouteOptions {
             width: opts.width,
             depth: opts.depth,
             own: &net,
+            owned: &owned,
             blocked: opts.blocked,
+            row_penalty: opts.row_penalty,
         };
-        let path = route_path_with(&working, &sub, start, goal)?;
+        let path = route_path_with(&working, &sub, start, goal).ok_or(goal)?;
         place_route(&mut working, &path);
         for node in &path {
             net.insert((node.x, node.z));
+            owned.insert((node.x, node.z, node.level));
         }
         paths.push(path);
     }
     *grid = working;
-    Some(paths)
+    Ok(paths)
 }
 
-/// 红石线在信号耗尽前最多连续走多少格。
+/// 在一条已经物化的路径上插入中继器，保证信号不会在途中衰减到 0。
 ///
-/// 原版红石线最多传 15 格，但端口东侧的火把需要端口本身仍然有电（功率至少
-/// 1），所以最后一段必须留出余量。取 10 既保证每个接收端附近都有中继器，
-/// 又不会让长线插入过多中继器。
-pub const MAX_DUST_RUN: usize = 10;
-
-/// 在一条已经物化的路径上按 `MAX_DUST_RUN` 插入中继器。
+/// 路径起点假定是满功率 15（拉杆，或 [`build`](super::build) 在单元输出上
+/// 预置的中继器）。每走一格衰减 1，中继器把下一格重新拉回 15。扫描以「满
+/// 功率格」为基准，超过预算就回退到最近一个可以放中继器的直线格补上——
+/// 即使路线连续拐弯，也不会因为「拐角不能放中继器」而错过补给点。汇点前
+/// 至少保留 2 点功率：汇点格还要再驱动单元输入端口那一格红石线。
 ///
-/// 只在同一层的笔直、前后都有邻居的格上替换，方向由路径顺序决定：路径是
-/// 驱动点 → 汇点，因此输入侧是 `path[i - 1]`，`facing` 指向输入侧（与原版
-/// 「从输出侧指向输入侧」一致）。已经存在的中继器会计入间距，不会被重复
-/// 覆盖。与路径垂直方向相邻的红石线说明这里有分叉，那里不插中继器，否则会
-/// 切断侧向分支。返回新插入的中继器数量。
+/// 返回新插入的中继器数量。
 pub fn insert_repeaters(grid: &mut PhysicalGrid, path: &[RouteNode]) -> usize {
+    /// 从满功率格到下一个中继器/汇点的最远距离。15 点功率足够走 14 格，
+    /// 但给拐角和汇点端口留出余量。
+    const MAX_DUST_RUN: u32 = 10;
     let mut inserted = 0;
-    let mut since_last = 0usize;
-    for i in 1..path.len() {
-        since_last += 1;
-        let node = path[i];
-        let dust = BlockPos::new(node.x, node.dust_y(), node.z);
+    if path.len() < 3 {
+        return 0;
+    }
+    // `full` 是最近一个满功率红石线格的路径下标：起点，或某个中继器的
+    // 输出侧。`cursor` 是当前检查到的格。
+    let mut full = 0usize;
+    let mut cursor = 1usize;
+    while cursor < path.len() {
+        let dust = BlockPos::new(path[cursor].x, path[cursor].dust_y(), path[cursor].z);
         if matches!(grid.get(dust), Some(PhysicalBlock::Repeater { .. })) {
-            since_last = 0;
+            // 已有中继器（同网络的其他分支先放过）：它把信号补满。
+            full = cursor + 1;
+            cursor += 1;
             continue;
         }
-        if since_last < MAX_DUST_RUN || i + 1 >= path.len() {
+        if cursor.saturating_sub(full) as u32 <= MAX_DUST_RUN {
+            cursor += 1;
             continue;
         }
-        let prev = path[i - 1];
-        let next = path[i + 1];
-        // 中继器可以放在任意一层：桥层的每格红石线下方都已经有支撑石头。
-        // 只要求前后都在同一层，保证这是一段水平直线（楼梯处不插）。
-        if prev.level != node.level || next.level != node.level {
-            continue;
+        // 功率快用完了：在 `(full, cursor]` 内回退寻找最近的可插入点。
+        // 汇点格（最后一个）不能替换成中继器，否则就接不到灯/端口了。
+        let hi = cursor.min(path.len() - 2);
+        let mut chosen = None;
+        if hi > full {
+            for j in (full + 1..=hi).rev() {
+                if can_insert_repeater(grid, path, j) {
+                    chosen = Some(j);
+                    break;
+                }
+            }
         }
-        let incoming = (node.x as i64 - prev.x as i64, node.z as i64 - prev.z as i64);
-        let outgoing = (next.x as i64 - node.x as i64, next.z as i64 - node.z as i64);
-        if incoming.0 != outgoing.0
-            || incoming.1 != outgoing.1
-            || incoming.0.abs() + incoming.1.abs() != 1
-        {
+        let Some(j) = chosen else {
+            // 这一段没有直线格（极端阶梯路线）。继续向前找第一个可用格，
+            // 尽力保住信号；最终仍由 harness 裁决。
+            let mut j = hi + 1;
+            while j < path.len() - 1 && !can_insert_repeater(grid, path, j) {
+                j += 1;
+            }
+            if j >= path.len() - 1 {
+                break;
+            }
+            place_repeater(grid, path, j);
+            inserted += 1;
+            full = j + 1;
+            cursor += 1;
             continue;
-        }
-        if !matches!(grid.get(dust), Some(PhysicalBlock::Dust { .. })) {
-            continue;
-        }
-        if side_branch(grid, node, incoming) {
-            continue;
-        }
-        let facing = direction(-incoming.0 as i32, -incoming.1 as i32);
-        grid.set(
-            dust,
-            PhysicalBlock::Repeater {
-                delay: 1,
-                facing,
-                locked: false,
-                powered: false,
-            },
-        );
-        since_last = 0;
+        };
+        place_repeater(grid, path, j);
         inserted += 1;
+        full = j + 1;
+        // 回退插入后，`cursor` 处的功率由新中继器重新计算，下一轮再判断。
     }
     inserted
+}
+
+/// `path[i]` 是否适合放中继器：必须是直线、同一层、当前还是红石线，
+/// 且没有垂直方向的分支（否则中继器会切断侧向支路）。
+fn can_insert_repeater(grid: &PhysicalGrid, path: &[RouteNode], i: usize) -> bool {
+    if i == 0 || i + 1 >= path.len() {
+        return false;
+    }
+    let node = path[i];
+    let prev = path[i - 1];
+    let next = path[i + 1];
+    if prev.level != node.level || next.level != node.level {
+        return false;
+    }
+    let incoming = (node.x as i64 - prev.x as i64, node.z as i64 - prev.z as i64);
+    let outgoing = (next.x as i64 - node.x as i64, next.z as i64 - node.z as i64);
+    if incoming.0 != outgoing.0
+        || incoming.1 != outgoing.1
+        || incoming.0.abs() + incoming.1.abs() != 1
+    {
+        return false;
+    }
+    let dust = BlockPos::new(node.x, node.dust_y(), node.z);
+    if !matches!(grid.get(dust), Some(PhysicalBlock::Dust { .. })) {
+        return false;
+    }
+    !side_branch(grid, node, incoming)
+}
+
+fn place_repeater(grid: &mut PhysicalGrid, path: &[RouteNode], i: usize) {
+    let node = path[i];
+    let prev = path[i - 1];
+    let incoming = (node.x as i64 - prev.x as i64, node.z as i64 - prev.z as i64);
+    let facing = direction(-incoming.0 as i32, -incoming.1 as i32);
+    grid.set(
+        BlockPos::new(node.x, node.dust_y(), node.z),
+        PhysicalBlock::Repeater {
+            delay: 1,
+            facing,
+            locked: false,
+            powered: false,
+        },
+    );
 }
 
 /// 顺序对多条分支插入中继器；树干上的中继器会被后续分支识别并计入间距。
@@ -387,12 +471,15 @@ pub fn fanout_demo() -> PhysicalGrid {
     grid.set(BlockPos::new(10, 1, 15), RedstoneLamp { lit: false });
 
     let own = HashSet::new();
+    let owned = HashSet::new();
     let blocked = HashSet::new();
     let opts = RouteOptions {
         width: 30,
         depth: 18,
         own: &own,
+        owned: &owned,
         blocked: &blocked,
+        row_penalty: &[],
     };
     let paths =
         route_tree(&mut grid, &opts, (2, 9), &[(10, 4), (10, 14)]).expect("fanout tree must route");
@@ -447,6 +534,17 @@ fn is_free(grid: &PhysicalGrid, opts: &RouteOptions<'_>, x: u32, z: u32, level: 
         if matches!(grid.get(adjacent), Some(PhysicalBlock::Dust { .. })) {
             return false;
         }
+        // 相邻格有一层高的红石线（桥面）时，本格红石线会通过它下方的支撑
+        // 石头形成「向上」连接，等于把两条网络短路。新桥对下方红石线的检查
+        // 在 `is_cell_available` 里做，这里补上反方向。
+        if dust_y < 3
+            && matches!(
+                grid.get(BlockPos::new(nx, dust_y + 1, nz)),
+                Some(PhysicalBlock::Dust { .. })
+            )
+        {
+            return false;
+        }
     }
     true
 }
@@ -474,12 +572,21 @@ fn is_cell_available(
     let dust_y = level as u32 + 1;
     let support_y = level as u32;
     let dust = BlockPos::new(x, dust_y, z);
-    if grid.get(dust).is_some() && !(is_own && level == 0) {
+    // 只允许复用「这一层确实属于本网络」的红石线；高架桥跨过的列在别的层，
+    // 不能被当成逻辑平面的自家线。复用自家桥段时，支撑石头本来就在，跳过下面
+    // 的「支撑必须为空」检查，否则第二条分支无法汇入同一条桥。
+    let reusable = match grid.get(dust) {
+        Some(block) => {
+            matches!(block, PhysicalBlock::Dust { .. }) && opts.owned.contains(&(x, z, level))
+        }
+        None => false,
+    };
+    if grid.get(dust).is_some() && !reusable {
         return false;
     }
     // 地板可以在布线完成后用 `PhysicalGrid::support_floor()` 统一补，
     // 因此搜索阶段不要求 y=0 已有石头；最终 `verify()` 仍会兜底。
-    if level > 0 {
+    if level > 0 && !reusable {
         // 桥面不能从红石灯正上方经过：桥的支撑石（y=2）被上层红石线弱充能后
         // 会把正下方的红石灯点亮，造成输出恒为 1。原版实测如此。
         if matches!(

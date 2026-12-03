@@ -1,0 +1,993 @@
+//! 从位级网表生成**真实红石**电路（M3-c）。
+//!
+//! M3-b 的增加器是手写坐标的演示板：9 个 NAND 单元的位置和每条网络都在代码里
+//! 写死。本模块把这一步自动化：
+//!
+//! 1. [`lower_to_nand`] 把 [`BitDesign`] 中的 AND / OR / XOR / NOT / MUX
+//!    全部拆成 NAND（NAND 是功能完备的），同时做常量折叠与相同门复用；
+//! 2. [`build`] 按逻辑层级摆放 NAND 单元，为每个输入端口留出西侧接入格，
+//!    用 M3-b 的 A* 路由器把驱动点连到所有汇点，长线自动插中继器；
+//! 3. 输入拉杆、输出红石灯和电源由构建器统一生成，返回带坐标的端口表，
+//!    harness 可以直接据此生成 spec。
+//!
+//! 限制：只接受组合逻辑。含 `Dff` 的设计会返回
+//! [`BuildError::SequentialUnsupported`]；时序电路要等 M4。
+//!
+//! 物理正确性仍由 [`PhysicalGrid::verify`] 兜底，逻辑正确性由
+//! [`NandNetlist::eval`] 和 harness 的真值表共同验证。
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+use crate::bitblast::{BitDesign, BitDriver, BitOp};
+
+use super::cells::{CellInstance, CellTemplate};
+use super::route::{insert_tree_repeaters, route_tree_checked, RouteOptions};
+use super::{BlockPos, PhysicalBlock, PhysicalGrid, Shape};
+
+/// NAND 单元模板的宽度与深度（与 [`CellTemplate::nand`] 一致）。
+const CELL_WIDTH: u32 = 6;
+const CELL_DEPTH: u32 = 5;
+
+/// 构建失败的原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildError {
+    /// 设计里有时序单元；当前物理后端只支持组合逻辑。
+    SequentialUnsupported { gate: String },
+    /// 某个逻辑门的输入数量不符合预期。
+    BadArity {
+        gate: String,
+        op: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+    /// 某条网络在给定板面内无法布通。
+    RouteFailed {
+        from: (u32, u32),
+        to: (u32, u32),
+        net: String,
+    },
+    /// 板面尺寸溢出（极端大的设计）。
+    TooLarge,
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BuildError::SequentialUnsupported { gate } => {
+                write!(f, "物理后端只支持组合逻辑，门 `{gate}` 是时序单元（Dff）")
+            }
+            BuildError::BadArity {
+                gate,
+                op,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "门 `{gate}`（{op}）期望 {expected} 个输入，实际 {actual} 个"
+            ),
+            BuildError::RouteFailed { from, to, net } => {
+                write!(f, "网络 `{net}` 从 {from:?} 到 {to:?} 布线失败")
+            }
+            BuildError::TooLarge => write!(f, "设计超出物理后端支持的板面尺寸"),
+        }
+    }
+}
+
+impl std::error::Error for BuildError {}
+
+/// 位级网表中的一个信号源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Signal {
+    /// 顶层输入的第 `usize` 位（按端口顺序、LSB 在前扁平化）。
+    Input(usize),
+    /// 常量 0 / 1。
+    Const(bool),
+    /// 第 `usize` 个 NAND 门的输出。
+    Gate(usize),
+}
+
+/// 一个 2 输入 NAND 门。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NandGate {
+    pub a: Signal,
+    pub b: Signal,
+}
+
+/// 扁平的输入位名称。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputBit {
+    pub name: String,
+    /// 端口内的位下标，LSB 为 0。
+    pub bit: usize,
+}
+
+/// 一个输出位及其驱动信号。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputBit {
+    pub name: String,
+    pub bit: usize,
+    pub signal: Signal,
+}
+
+/// 只含 NAND 的组合网表。
+#[derive(Debug, Clone, Default)]
+pub struct NandNetlist {
+    pub name: String,
+    pub inputs: Vec<InputBit>,
+    pub outputs: Vec<OutputBit>,
+    pub gates: Vec<NandGate>,
+}
+
+impl NandNetlist {
+    /// 按输入向量求值，返回输出位（顺序与 [`Self::outputs`] 一致）。
+    ///
+    /// 纯逻辑求值，不涉及红石时序；用于验证降级本身是否等价。
+    pub fn eval(&self, inputs: &[bool]) -> Vec<bool> {
+        assert_eq!(
+            inputs.len(),
+            self.inputs.len(),
+            "input vector has wrong width"
+        );
+        let mut values: Vec<bool> = Vec::with_capacity(self.gates.len());
+        let value_of = |sig: Signal, values: &[bool]| -> bool {
+            match sig {
+                Signal::Const(v) => v,
+                Signal::Input(i) => inputs[i],
+                Signal::Gate(g) => values[g],
+            }
+        };
+        for gate in &self.gates {
+            let a = value_of(gate.a, &values);
+            let b = value_of(gate.b, &values);
+            values.push(!(a && b));
+        }
+        self.outputs
+            .iter()
+            .map(|o| value_of(o.signal, &values))
+            .collect()
+    }
+}
+
+/// 把位级设计拆成只含 NAND 的组合网表。
+///
+/// * `Not a` → `NAND(a, a)`
+/// * `And a,b` → `NAND(NAND(a,b), NAND(a,b))`
+/// * `Or a,b` → `NAND(NAND(a,a), NAND(b,b))`
+/// * `Xor a,b` → 4 个 NAND
+/// * `Mux sel,a,b` → `(sel & a) | (!sel & b)`，4 个 NAND
+///
+/// 常量会被折叠；相同的 NAND 输入对会复用同一个门，因此扇出可能大于 1。
+pub fn lower_to_nand(design: &BitDesign) -> Result<NandNetlist, BuildError> {
+    Lowerer::new(design).run()
+}
+
+struct Lowerer<'a> {
+    design: &'a BitDesign,
+    out: NandNetlist,
+    bit_signal: HashMap<usize, Signal>,
+    gate_signal: HashMap<usize, Signal>,
+    cache: HashMap<(Signal, Signal), usize>,
+}
+
+impl<'a> Lowerer<'a> {
+    fn new(design: &'a BitDesign) -> Self {
+        Self {
+            design,
+            out: NandNetlist {
+                name: design.name.clone(),
+                ..Default::default()
+            },
+            bit_signal: HashMap::new(),
+            gate_signal: HashMap::new(),
+            cache: HashMap::new(),
+        }
+    }
+
+    fn run(mut self) -> Result<NandNetlist, BuildError> {
+        let mut flat = 0usize;
+        for port in &self.design.inputs {
+            for (bit, id) in port.bits.iter().enumerate() {
+                self.bit_signal.insert(*id, Signal::Input(flat));
+                self.out.inputs.push(InputBit {
+                    name: port.name.clone(),
+                    bit,
+                });
+                flat += 1;
+            }
+        }
+        for port in &self.design.outputs {
+            for (bit, id) in port.bits.iter().enumerate() {
+                let signal = self.signal_of_bit(*id)?;
+                self.out.outputs.push(OutputBit {
+                    name: port.name.clone(),
+                    bit,
+                    signal,
+                });
+            }
+        }
+        Ok(self.out)
+    }
+
+    fn signal_of_bit(&mut self, id: usize) -> Result<Signal, BuildError> {
+        if let Some(sig) = self.bit_signal.get(&id) {
+            return Ok(*sig);
+        }
+        let driver = match self.design.bits.get(id) {
+            Some(v) => v.driver,
+            None => return Ok(Signal::Const(false)),
+        };
+        let sig = match driver {
+            BitDriver::Input => {
+                // 未登记的输入位只可能来自异常构造；给一个稳定占位。
+                let index = self.out.inputs.len();
+                self.out.inputs.push(InputBit {
+                    name: format!("in{index}"),
+                    bit: 0,
+                });
+                Signal::Input(index)
+            }
+            BitDriver::Const(v) => Signal::Const(v),
+            BitDriver::Gate(gi) => self.materialize(gi)?,
+        };
+        self.bit_signal.insert(id, sig);
+        Ok(sig)
+    }
+
+    fn materialize(&mut self, gi: usize) -> Result<Signal, BuildError> {
+        if let Some(sig) = self.gate_signal.get(&gi) {
+            return Ok(*sig);
+        }
+        let gate = match self.design.gates.get(gi) {
+            Some(g) => g.clone(),
+            None => return Ok(Signal::Const(false)),
+        };
+        if gate.op == BitOp::Dff {
+            return Err(BuildError::SequentialUnsupported { gate: gate.name });
+        }
+        let mut args = Vec::with_capacity(gate.args.len());
+        for id in &gate.args {
+            args.push(self.signal_of_bit(*id)?);
+        }
+        let arity = match gate.op {
+            BitOp::Not => 1,
+            BitOp::And | BitOp::Or | BitOp::Xor => 2,
+            BitOp::Mux => 3,
+            BitOp::Dff => 1,
+        };
+        if args.len() != arity {
+            return Err(BuildError::BadArity {
+                gate: gate.name.clone(),
+                op: gate.op.as_str(),
+                expected: arity,
+                actual: args.len(),
+            });
+        }
+        let sig = match gate.op {
+            BitOp::Not => self.nand(args[0], args[0]),
+            BitOp::And => {
+                let t = self.nand(args[0], args[1]);
+                self.nand(t, t)
+            }
+            BitOp::Or => {
+                let na = self.nand(args[0], args[0]);
+                let nb = self.nand(args[1], args[1]);
+                self.nand(na, nb)
+            }
+            BitOp::Xor => {
+                let t = self.nand(args[0], args[1]);
+                let u = self.nand(args[0], t);
+                let v = self.nand(args[1], t);
+                self.nand(u, v)
+            }
+            BitOp::Mux => {
+                let sel = args[0];
+                let ns = self.nand(sel, sel);
+                let t1 = self.nand(sel, args[1]);
+                let t2 = self.nand(ns, args[2]);
+                self.nand(t1, t2)
+            }
+            BitOp::Dff => unreachable!("Dff is rejected above"),
+        };
+        self.gate_signal.insert(gi, sig);
+        Ok(sig)
+    }
+
+    fn nand(&mut self, a: Signal, b: Signal) -> Signal {
+        if a == Signal::Const(false) || b == Signal::Const(false) {
+            return Signal::Const(true);
+        }
+        if a == Signal::Const(true) {
+            return self.invert(b);
+        }
+        if b == Signal::Const(true) {
+            return self.invert(a);
+        }
+        if a == b {
+            return self.invert(a);
+        }
+        let key = if a <= b { (a, b) } else { (b, a) };
+        if let Some(gi) = self.cache.get(&key) {
+            return Signal::Gate(*gi);
+        }
+        let gi = self.out.gates.len();
+        self.out.gates.push(NandGate { a: key.0, b: key.1 });
+        self.cache.insert(key, gi);
+        Signal::Gate(gi)
+    }
+
+    fn invert(&mut self, a: Signal) -> Signal {
+        match a {
+            Signal::Const(v) => Signal::Const(!v),
+            _ => {
+                let key = (a, a);
+                if let Some(gi) = self.cache.get(&key) {
+                    return Signal::Gate(*gi);
+                }
+                let gi = self.out.gates.len();
+                self.out.gates.push(NandGate { a, b: a });
+                self.cache.insert(key, gi);
+                Signal::Gate(gi)
+            }
+        }
+    }
+}
+
+/// 一个已经摆到板面上的 NAND 单元。
+#[derive(Debug, Clone)]
+struct PlacedGate {
+    cell: CellInstance,
+}
+
+impl PlacedGate {
+    /// 单元输出引出的末端格。
+    ///
+    /// 模板输出端口在单元东边缘。这里向东再固定引出两格：第一格是恢复满
+    /// 功率的中继器，第二格是路由的**源**。预置的红石线会让其他网络无法在
+    /// 它四邻铺线（同层相邻红石线会短路），因此这个出口永远不会被后来的
+    /// 网络封死；中继器保证源格是 15 点满功率。
+    fn source(&self) -> (u32, u32) {
+        (self.cell.output.0 + 2, self.cell.output.1)
+    }
+
+    /// 从端口到引出末端的整段本网络格。
+    fn lead(&self) -> [(u32, u32); 3] {
+        [
+            self.cell.output,
+            (self.cell.output.0 + 1, self.cell.output.1),
+            self.source(),
+        ]
+    }
+}
+
+/// 构建结果中的输入端口。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltInput {
+    pub name: String,
+    pub bit: usize,
+    /// 拉杆位置。
+    pub lever: (u32, u32),
+    /// 拉杆驱动的红石线格，也是这条输入网络的根。
+    pub source: (u32, u32),
+}
+
+/// 构建结果中的输出端口。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltOutput {
+    pub name: String,
+    pub bit: usize,
+    /// 红石灯位置。
+    pub lamp: (u32, u32),
+    pub signal: Signal,
+}
+
+/// 一块已经完成布线、可以直接导出的电路。
+#[derive(Debug, Clone)]
+pub struct Built {
+    pub grid: PhysicalGrid,
+    pub nand_cells: usize,
+    pub inputs: Vec<BuiltInput>,
+    pub outputs: Vec<BuiltOutput>,
+}
+
+impl Built {
+    /// 红石灯所在的方块坐标（`y = 1`）。
+    pub fn lamp_pos(&self, output: &BuiltOutput) -> BlockPos {
+        BlockPos::new(output.lamp.0, 1, output.lamp.1)
+    }
+
+    /// 拉杆所在的方块坐标（`y = 1`）。
+    pub fn lever_pos(&self, input: &BuiltInput) -> BlockPos {
+        BlockPos::new(input.lever.0, 1, input.lever.1)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BuildConfig {
+    pitch_x: u32,
+    pitch_z: u32,
+    long_first: bool,
+    /// `true`：每个门独占一列，按拓扑顺序从左到右排成一条流水线；
+    /// `false`：按逻辑层分列，同层门纵向堆叠。
+    linear: bool,
+}
+
+/// 从位级网表生成完整电路。失败时自动换更宽的布线通道重试。
+pub fn build(design: &BitDesign) -> Result<Built, BuildError> {
+    let net = lower_to_nand(design)?;
+    let configs = [
+        BuildConfig {
+            pitch_x: 16,
+            pitch_z: 11,
+            long_first: false,
+            linear: true,
+        },
+        BuildConfig {
+            pitch_x: 16,
+            pitch_z: 11,
+            long_first: true,
+            linear: true,
+        },
+        BuildConfig {
+            pitch_x: 20,
+            pitch_z: 13,
+            long_first: false,
+            linear: true,
+        },
+        BuildConfig {
+            pitch_x: 20,
+            pitch_z: 13,
+            long_first: true,
+            linear: true,
+        },
+        BuildConfig {
+            pitch_x: 24,
+            pitch_z: 15,
+            long_first: true,
+            linear: false,
+        },
+    ];
+
+    let mut last = None;
+    for config in configs {
+        match build_with_config(&net, config) {
+            Ok(built) => return Ok(built),
+            Err(err) => last = Some(err),
+        }
+    }
+    Err(last.unwrap_or(BuildError::TooLarge))
+}
+
+fn build_with_config(net: &NandNetlist, cfg: BuildConfig) -> Result<Built, BuildError> {
+    const LEFT: u32 = 10;
+    const TOP: u32 = 6;
+    const RIGHT: u32 = 16;
+    const BOTTOM: u32 = 40;
+    const INPUT_PITCH: u32 = 3;
+    const OUTPUT_PITCH: u32 = 3;
+
+    let layers = layers_of(net);
+    let (cols, rows, max_col, max_rows) = if cfg.linear {
+        let cols: Vec<u32> = (0..net.gates.len() as u32).collect();
+        let max_col = cols.iter().copied().max().unwrap_or(0);
+        (cols, vec![0u32; net.gates.len()], max_col, 0)
+    } else {
+        let mut row_counts: HashMap<u32, u32> = HashMap::new();
+        let mut rows = Vec::with_capacity(net.gates.len());
+        let mut cols = Vec::with_capacity(net.gates.len());
+        for &layer in &layers {
+            let row = row_counts.entry(layer).or_insert(0);
+            rows.push(*row);
+            *row += 1;
+            cols.push(layer.saturating_sub(1));
+        }
+        let max_col = cols.iter().copied().max().unwrap_or(0);
+        let max_rows = row_counts.values().copied().max().unwrap_or(0);
+        (cols, rows, max_col, max_rows)
+    };
+
+    let input_bottom = 2 + net.inputs.len().saturating_sub(1) as u32 * INPUT_PITCH + 4;
+    let output_bottom = 2 + net.outputs.len().saturating_sub(1) as u32 * OUTPUT_PITCH + 4;
+
+    let width = LEFT + max_col * cfg.pitch_x + CELL_WIDTH + RIGHT;
+    let mut depth = TOP + max_rows * cfg.pitch_z + CELL_DEPTH + BOTTOM;
+    depth = depth.max(input_bottom).max(output_bottom);
+    if width > 4096 || depth > 4096 {
+        return Err(BuildError::TooLarge);
+    }
+
+    let mut grid = PhysicalGrid::new();
+    let dust = || PhysicalBlock::Dust {
+        east: Shape::None,
+        north: Shape::None,
+        south: Shape::None,
+        west: Shape::None,
+    };
+    let template = CellTemplate::nand();
+    let mut gates = Vec::with_capacity(net.gates.len());
+    for gi in 0..net.gates.len() {
+        let origin = (LEFT + cols[gi] * cfg.pitch_x, TOP + rows[gi] * cfg.pitch_z);
+        let cell = template.stamp(&mut grid, origin);
+        // 输出引出线：端口 → 中继器 → 路由源。
+        //
+        // 模板输出端口紧贴单元内部的合并列，本身只有约 12 点功率；如果路由
+        // 直接从端口出发，第一段超过 10 格就会衰减到 0，后续中继器即使插在
+        // 12 格外也收不到信号（M3-c 调试时实际踩到过）。在引出线上加一级
+        // 中继器，把每条网络的源恢复成满功率 15，长线和拐角都不再受单元
+        // 内部功率余量影响。
+        grid.set(
+            BlockPos::new(cell.output.0 + 1, 1, cell.output.1),
+            PhysicalBlock::Repeater {
+                delay: 1,
+                facing: super::Dir4::West,
+                locked: false,
+                powered: false,
+            },
+        );
+        grid.set(BlockPos::new(cell.output.0 + 2, 1, cell.output.1), dust());
+        gates.push(PlacedGate { cell });
+    }
+
+    // 所有输入端口先放接入格，保证端口西侧不会被别的网络占用。
+    let mut blocked: HashSet<(u32, u32)> = HashSet::new();
+    for gate in &gates {
+        blocked.extend(gate.cell.blocked_cells());
+        for (_, port) in &gate.cell.inputs {
+            if port.1 > 0 {
+                blocked.insert((port.0, port.1 - 1));
+            }
+            if port.1 + 1 < depth {
+                blocked.insert((port.0, port.1 + 1));
+            }
+        }
+    }
+    for gate in &gates {
+        for (_, port) in &gate.cell.inputs {
+            grid.set(BlockPos::new(port.0 - 1, 1, port.1), dust());
+        }
+    }
+
+    // 输入夹具：每根输入线一个拉杆 + 一格源红石线。
+    let mut inputs = Vec::with_capacity(net.inputs.len());
+    for (i, bit) in net.inputs.iter().enumerate() {
+        let z = 2 + i as u32 * INPUT_PITCH;
+        let lever = (1, z);
+        let source = (2, z);
+        grid.set(
+            BlockPos::new(lever.0, 1, lever.1),
+            PhysicalBlock::Lever { powered: false },
+        );
+        grid.set(BlockPos::new(source.0, 1, source.1), dust());
+        inputs.push(BuiltInput {
+            name: bit.name.clone(),
+            bit: bit.bit,
+            lever,
+            source,
+        });
+    }
+
+    // 输出夹具：右侧一列红石灯，灯西侧留一格红石线作为布线终点。
+    let lamp_x = width - 2;
+    let goal_x = width - 3;
+    let mut outputs = Vec::with_capacity(net.outputs.len());
+    for (i, out) in net.outputs.iter().enumerate() {
+        let z = 2 + i as u32 * OUTPUT_PITCH;
+        grid.set(
+            BlockPos::new(lamp_x, 1, z),
+            PhysicalBlock::RedstoneLamp { lit: false },
+        );
+        grid.set(BlockPos::new(goal_x, 1, z), dust());
+        if out.signal == Signal::Const(true) {
+            grid.set(
+                BlockPos::new(goal_x - 1, 1, z),
+                PhysicalBlock::RedstoneBlock,
+            );
+        }
+        outputs.push(BuiltOutput {
+            name: out.name.clone(),
+            bit: out.bit,
+            lamp: (lamp_x, z),
+            signal: out.signal,
+        });
+    }
+
+    // 收集每条网络（按驱动信号）的汇点。
+    struct Sink {
+        goal: (u32, u32),
+        own: Vec<(u32, u32)>,
+    }
+    let mut nets: HashMap<Signal, Vec<Sink>> = HashMap::new();
+    for (gi, gate) in gates.iter().enumerate() {
+        let nand = net.gates[gi];
+        let sigs = [nand.a, nand.b];
+        for (index, (_, port)) in gate.cell.inputs.iter().enumerate() {
+            let goal = (port.0 - 1, port.1);
+            nets.entry(sigs[index]).or_default().push(Sink {
+                goal,
+                own: vec![*port, goal],
+            });
+        }
+    }
+    for (i, out) in net.outputs.iter().enumerate() {
+        if out.signal == Signal::Const(false) || out.signal == Signal::Const(true) {
+            continue;
+        }
+        let z = 2 + i as u32 * OUTPUT_PITCH;
+        // 灯西侧那一格必须是「直通」红石线。MCHPRS（以及部分版本的原版判定）
+        // 里，纯水平拐角（南北 + 东）不会点亮正东的红石灯，而直通或「上台阶 + 东」
+        // 会。因此把灯前第二格作为布线终点，并预留灯前第一格，保证它是直的。
+        nets.entry(out.signal).or_default().push(Sink {
+            goal: (goal_x - 1, z),
+            own: vec![(goal_x, z), (goal_x - 1, z)],
+        });
+    }
+
+    // 固定网络顺序：`HashMap` 的迭代顺序随进程随机，会让同一设计每次生成
+    // 不同的（虽然都正确的）布线与方块数。按信号排序保证可复现。
+    let mut nets: Vec<(Signal, Vec<Sink>)> = nets.into_iter().collect();
+    nets.sort_by_key(|(sig, _)| *sig);
+
+    // 每条网络：驱动源 + 全部汇点（汇点各自已占的端口格）。
+    struct NetRoute {
+        sig: Signal,
+        source: (u32, u32),
+        own: Vec<(u32, u32)>,
+        goals: Vec<(u32, u32)>,
+        span: u32,
+    }
+    let mut routes: Vec<NetRoute> = Vec::with_capacity(nets.len());
+    for (sig, sinks) in nets {
+        let source = source_of(&gates, &inputs, sig);
+        let mut own = HashSet::new();
+        own.insert(source);
+        if let Signal::Gate(gate) = sig {
+            if let Some(placed) = gates.get(gate) {
+                own.extend(placed.lead());
+            }
+        }
+        for sink in &sinks {
+            own.extend(sink.own.iter().copied());
+        }
+        let goals: Vec<(u32, u32)> = sinks
+            .iter()
+            .map(|s| s.goal)
+            .filter(|goal| *goal != source)
+            .collect();
+        if goals.is_empty() {
+            continue;
+        }
+        let span = goals
+            .iter()
+            .map(|goal| manhattan(source, *goal))
+            .max()
+            .unwrap_or(0);
+        routes.push(NetRoute {
+            sig,
+            source,
+            own: own.into_iter().collect(),
+            goals,
+            span,
+        });
+    }
+
+    // A* 是贪心的：先布的长线容易把后来者围死，占用顺序与走线行对结果影响
+    // 很大。这里在「只含单元与夹具」的底板上反复尝试不同的网络顺序和行代价，
+    // 直到整块板布通。底板每次克隆，失败的一轮不会留下任何线。
+    let base = grid.clone();
+    let band_lo = TOP;
+    let band_hi = TOP + CELL_DEPTH;
+    let spans: Vec<u32> = routes.iter().map(|r| r.span).collect();
+    let source_x: Vec<u32> = routes.iter().map(|r| r.source.0).collect();
+    let sink_count: Vec<usize> = routes.iter().map(|r| r.goals.len()).collect();
+    let mut last = None;
+
+    for attempt in 0..ROUTE_ATTEMPTS {
+        let mut trial = base.clone();
+        let order = route_order(
+            routes.len(),
+            if cfg.long_first { attempt + 1 } else { attempt },
+            &spans,
+            &source_x,
+            &sink_count,
+        );
+        let penalty = route_penalty(attempt, band_lo, band_hi, depth);
+        let mut failure = None;
+        let debug = std::env::var_os("RF_DUMP_ROUTES").is_some();
+        if debug {
+            eprintln!("--- attempt {attempt} ---");
+        }
+        for &ri in &order {
+            let route = &routes[ri];
+            let own: HashSet<(u32, u32)> = route.own.iter().copied().collect();
+            let owned: HashSet<(u32, u32, u8)> = own.iter().map(|&(x, z)| (x, z, 0)).collect();
+            let opts = RouteOptions {
+                width,
+                depth,
+                own: &own,
+                owned: &owned,
+                blocked: &blocked,
+                row_penalty: &penalty,
+            };
+            match route_tree_checked(&mut trial, &opts, route.source, &route.goals) {
+                Ok(paths) => {
+                    if debug {
+                        eprintln!(
+                            "net {:?} src {:?} goals {:?}",
+                            route.sig, route.source, route.goals
+                        );
+                        let mut own_sorted: Vec<_> = route.own.clone();
+                        own_sorted.sort_unstable();
+                        eprintln!("  own {:?}", own_sorted);
+                        for path in &paths {
+                            let text: Vec<String> = path
+                                .iter()
+                                .map(|n| format!("({},{},L{})", n.x, n.z, n.level))
+                                .collect();
+                            eprintln!("  {}", text.join(" "));
+                        }
+                    }
+                    insert_tree_repeaters(&mut trial, &paths);
+                }
+                Err(goal) => {
+                    last = Some(BuildError::RouteFailed {
+                        from: route.source,
+                        to: goal,
+                        net: format!("{:?}", route.sig),
+                    });
+                    failure = last.clone();
+                    break;
+                }
+            }
+        }
+        if failure.is_none() {
+            let mut grid = trial;
+            grid.support_floor();
+            grid.refresh_dust_shapes();
+            return Ok(Built {
+                nand_cells: gates.len(),
+                grid,
+                inputs,
+                outputs,
+            });
+        }
+    }
+
+    Err(last.unwrap_or(BuildError::TooLarge))
+}
+
+/// 布线尝试次数：顺序 + 行代价的组合。
+const ROUTE_ATTEMPTS: usize = 24;
+
+/// 第 `attempt` 轮的布线顺序。
+///
+/// 前几轮用确定的启发式（短线优先、长线优先、从左/从右），之后用固定种子的
+/// 洗牌枚举更多排列，保证结果可复现。
+fn route_order(
+    count: usize,
+    attempt: usize,
+    spans: &[u32],
+    source_x: &[u32],
+    sink_count: &[usize],
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..count).collect();
+    match attempt {
+        0 => order.sort_by_key(|&i| (spans[i], i)),
+        1 => order.sort_by_key(|&i| (u32::MAX - spans[i], i)),
+        2 => order.sort_by_key(|&i| (source_x[i], i)),
+        3 => order.sort_by_key(|&i| (u32::MAX - source_x[i], i)),
+        4 => order.sort_by_key(|&i| (sink_count[i], spans[i], i)),
+        5 => order.sort_by_key(|&i| (usize::MAX - sink_count[i], spans[i], i)),
+        _ => {
+            let mut state =
+                0x9E37_79B9_7F4A_7C15u64 ^ (attempt as u64).wrapping_mul(0x2545_F491_4F6C_DD1D);
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            for i in (1..count).rev() {
+                let j = (next() % (i as u64 + 1)) as usize;
+                order.swap(i, j);
+            }
+        }
+    }
+    order
+}
+
+/// 第 `attempt` 轮的「行代价」：把长线推离单元行，减少互相围堵。
+fn route_penalty(attempt: usize, band_lo: u32, band_hi: u32, depth: u32) -> Vec<(u32, u32, u32)> {
+    match attempt % 6 {
+        0 => Vec::new(),
+        1 => vec![(band_lo, band_hi, 6)],
+        2 => vec![(band_lo.saturating_sub(1), band_hi + 1, 10)],
+        3 => vec![(0, band_lo.saturating_sub(1), 2)],
+        4 => vec![(band_hi + 1, depth.saturating_sub(1), 2)],
+        _ => vec![
+            (band_lo, band_hi, 3),
+            (band_hi + 1, depth.saturating_sub(1), 1),
+        ],
+    }
+}
+
+fn layers_of(net: &NandNetlist) -> Vec<u32> {
+    let mut layers = Vec::with_capacity(net.gates.len());
+    for gate in &net.gates {
+        let a = layer_of_signal(gate.a, &layers);
+        let b = layer_of_signal(gate.b, &layers);
+        layers.push(a.max(b) + 1);
+    }
+    layers
+}
+
+fn layer_of_signal(sig: Signal, layers: &[u32]) -> u32 {
+    match sig {
+        Signal::Input(_) | Signal::Const(_) => 0,
+        Signal::Gate(g) => layers.get(g).copied().unwrap_or(0),
+    }
+}
+
+/// 找到某个信号驱动的已放置 NAND 单元的输出端口。
+fn source_of(gates: &[PlacedGate], inputs: &[BuiltInput], sig: Signal) -> (u32, u32) {
+    match sig {
+        Signal::Input(i) => inputs.get(i).map(|input| input.source).unwrap_or((2, 2)),
+        Signal::Gate(g) => gates.get(g).map(PlacedGate::source).unwrap_or((2, 2)),
+        Signal::Const(_) => (2, 2),
+    }
+}
+
+fn manhattan(a: (u32, u32), b: (u32, u32)) -> u32 {
+    a.0.abs_diff(b.0) + a.1.abs_diff(b.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitblast::blast;
+
+    fn design_of(src: &str) -> BitDesign {
+        let (_, net, mut bag) = crate::compile_source(src, None);
+        assert!(!bag.has_errors(), "{:?}", bag.items);
+        let design = blast(&net, &mut bag);
+        assert!(!bag.has_errors(), "{:?}", bag.items);
+        design
+    }
+
+    #[test]
+    fn xor_lowers_to_four_nand_gates() {
+        let design = design_of("module m(input a, input b, output y) { assign y = a ^ b; }");
+        let net = lower_to_nand(&design).expect("lower");
+        assert_eq!(net.gates.len(), 4);
+        for a in [false, true] {
+            for b in [false, true] {
+                let out = net.eval(&[a, b]);
+                assert_eq!(out, vec![a ^ b], "a={a} b={b}");
+            }
+        }
+    }
+
+    #[test]
+    fn logic_is_preserved_with_mixed_gates() {
+        let src = "module m(input [1:0] a, input [1:0] b, input s, output [2:0] y) {
+            assign y = s ? (a + b) : (a & b);
+        }";
+        let design = design_of(src);
+        let net = lower_to_nand(&design).expect("lower");
+        assert!(net.gates.len() > 4);
+        for value_a in 0..4u32 {
+            for value_b in 0..4u32 {
+                for s in [false, true] {
+                    let inputs = [
+                        value_a & 1 == 1,
+                        value_a & 2 == 2,
+                        value_b & 1 == 1,
+                        value_b & 2 == 2,
+                        s,
+                    ];
+                    let got = net.eval(&inputs);
+                    let got = got
+                        .iter()
+                        .enumerate()
+                        .fold(0u32, |acc, (i, bit)| acc | (u32::from(*bit) << i));
+                    let want = if s {
+                        (value_a + value_b) & 7
+                    } else {
+                        value_a & value_b
+                    };
+                    assert_eq!(got, want, "a={value_a} b={value_b} s={s}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn constants_fold_away() {
+        let design =
+            design_of("module m(input a, output [1:0] y) { assign y = {1'b1, a & 1'b0}; }");
+        let net = lower_to_nand(&design).expect("lower");
+        assert_eq!(net.gates.len(), 0, "gates: {:?}", net.gates);
+        assert_eq!(net.eval(&[false]), vec![false, true]);
+        assert_eq!(net.eval(&[true]), vec![false, true]);
+    }
+
+    #[test]
+    fn sequential_design_is_rejected() {
+        let design = design_of(
+            "module m(input clk, input d, output q) { reg r; always @(posedge clk) { r <= d; } assign q = r; }",
+        );
+        match lower_to_nand(&design) {
+            Err(BuildError::SequentialUnsupported { .. }) => {}
+            other => panic!("expected sequential rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn full_adder_builds_and_verifies() {
+        let src = "module m(
+            input a, input b, input cin,
+            output sum, output cout
+        ) {
+            wire [1:0] t = {1'b0, a} + {1'b0, b} + cin;
+            assign sum = t[0];
+            assign cout = t[1];
+        }";
+        let design = design_of(src);
+        let net = lower_to_nand(&design).expect("lower");
+        for value in 0..8u32 {
+            let inputs = [value & 1 == 1, value & 2 == 2, value & 4 == 4];
+            let got = net.eval(&inputs);
+            let sum = u32::from(got[0]);
+            let cout = u32::from(got[1]);
+            let a = u32::from(inputs[0]);
+            let b = u32::from(inputs[1]);
+            let cin = u32::from(inputs[2]);
+            assert_eq!(sum, (a + b + cin) & 1, "sum for {value}");
+            assert_eq!(cout, (a + b + cin) >> 1, "cout for {value}");
+        }
+
+        let built = build(&design).expect("build");
+        assert_eq!(built.inputs.len(), 3);
+        assert_eq!(built.outputs.len(), 2);
+        assert!(built.nand_cells >= 9);
+        assert_eq!(built.grid.verify(), Vec::new());
+    }
+
+    #[test]
+    fn output_feeds_enter_the_lamp_straight_from_the_west() {
+        // MCHPRS 不会用「南北 + 东」这种水平拐角的红石线点亮正东的灯，只有
+        // 直通（或上台阶 + 东）才行。输出夹具必须保证灯前一格西侧有连线，
+        // 否则真值表在灯这一步就会错。用全加器覆盖两个输出。
+        let src = "module m(
+            input a, input b, input cin,
+            output sum, output cout
+        ) {
+            wire [1:0] t = {1'b0, a} + {1'b0, b} + cin;
+            assign sum = t[0];
+            assign cout = t[1];
+        }";
+        let design = design_of(src);
+        let built = build(&design).expect("build");
+        for out in &built.outputs {
+            let lamp = BlockPos::new(out.lamp.0, 1, out.lamp.1);
+            assert!(
+                matches!(
+                    built.grid.get(lamp),
+                    Some(PhysicalBlock::RedstoneLamp { .. })
+                ),
+                "missing lamp for {out:?}"
+            );
+            let feed = BlockPos::new(out.lamp.0 - 1, 1, out.lamp.1);
+            match built.grid.get(feed) {
+                Some(PhysicalBlock::Dust { east, west, .. }) => {
+                    assert_eq!(*east, Shape::Side, "feed must point at the lamp: {out:?}");
+                    assert_ne!(
+                        *west,
+                        Shape::None,
+                        "feed must not be a bare corner: {out:?}"
+                    );
+                }
+                other => panic!("expected dust west of {out:?}, got {other:?}"),
+            }
+        }
+    }
+}

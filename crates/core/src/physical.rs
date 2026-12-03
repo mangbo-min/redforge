@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use crate::export::{sponge_bytes, BlockState, ExportError, ExportOptions, VoxelGrid};
 
 pub mod adder;
+pub mod build;
 pub mod cells;
 pub mod route;
 
