@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RedForge Studio</title>
+  <link rel="stylesheet" href="/studio.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">RF</span>
+      <div>
+        <h1>RedForge Studio</h1>
+        <p>DSL → 可运行的真实红石电路</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="status" class="status idle">就绪</span>
+      <button id="btn-compile" class="primary" title="Ctrl+Enter">编译 <kbd>Ctrl↵</kbd></button>
+      <button id="btn-physical" title="真实布局布线并导出 .schem">物理构建</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="sidebar">
+      <section class="side-section">
+        <h2>示例</h2>
+        <ul id="examples" class="example-list"><li class="muted">加载中…</li></ul>
+      </section>
+
+      <section class="side-section">
+        <h2>文件</h2>
+        <label class="field">保存名
+          <input id="save-name" placeholder="my_design" autocomplete="off">
+        </label>
+        <button id="btn-save" class="wide">保存到 examples/</button>
+        <label class="field">顶层模块
+          <input id="top-name" placeholder="可选" autocomplete="off">
+        </label>
+      </section>
+
+      <section class="side-section hint">
+        <h2>提示</h2>
+        <p><kbd>Ctrl</kbd> + <kbd>Enter</kbd> 编译</p>
+        <p>物理构建会真实布局布线，复杂电路需要数秒到数分钟。</p>
+        <p>产物写入项目下的 <code>redforge-out/</code>。</p>
+      </section>
+    </aside>
+
+    <section class="editor-pane">
+      <div class="editor-head">
+        <span id="file-label">未命名.rf</span>
+        <span id="dirty" class="dirty" hidden>● 已修改</span>
+      </div>
+      <div class="editor-wrap">
+        <pre id="gutter" class="gutter" aria-hidden="true">1</pre>
+        <div class="code-layer">
+          <pre id="highlight" class="highlight" aria-hidden="true"><code></code></pre>
+          <textarea id="code" class="code" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off"></textarea>
+        </div>
+      </div>
+      <div class="editor-foot">
+        <span id="cursor">第 1 行, 第 1 列</span>
+        <span id="module-label" class="muted"></span>
+      </div>
+    </section>
+
+    <aside class="inspector">
+      <nav class="tabs">
+        <button data-tab="diag" class="active">诊断</button>
+        <button data-tab="stats">统计</button>
+        <button data-tab="preview">布局</button>
+      </nav>
+
+      <div id="tab-diag" class="tab-panel active">
+        <ul id="diagnostics" class="diags">
+          <li class="empty">还没有编译。</li>
+        </ul>
+      </div>
+
+      <div id="tab-stats" class="tab-panel">
+        <dl id="stats" class="stats">
+          <dt>状态</dt><dd class="muted">还没有编译。</dd>
+        </dl>
+      </div>
+
+      <div id="tab-preview" class="tab-panel preview-panel">
+        <div class="preview-tools">
+          <label class="layer-row">Y 层
+            <input id="layer" type="range" min="0" max="0" value="0">
+            <span id="layer-label">0</span>
+          </label>
+          <label class="check"><input id="overlay" type="checkbox"> 叠加全部层</label>
+          <label class="check">缩放
+            <select id="zoom">
+              <option value="fit" selected>适应</option>
+              <option value="1">1px</option>
+              <option value="2">2px</option>
+              <option value="3">3px</option>
+              <option value="4">4px</option>
+              <option value="6">6px</option>
+              <option value="8">8px</option>
+            </select>
+          </label>
+          <button id="btn-fit" class="small">适应宽度</button>
+        </div>
+        <div id="canvas-wrap" class="canvas-wrap">
+          <canvas id="canvas" width="600" height="360"></canvas>
+        </div>
+        <div id="legend" class="legend">
+          <span><i class="sw stone"></i>石头</span>
+          <span><i class="sw dust"></i>红石线</span>
+          <span><i class="sw repeater"></i>中继器</span>
+          <span><i class="sw torch"></i>火把</span>
+          <span><i class="sw lamp"></i>红石灯</span>
+          <span><i class="sw lever"></i>拉杆</span>
+          <span><i class="sw block"></i>红石块</span>
+        </div>
+        <p id="preview-note" class="muted">点击“物理构建”后显示布局。</p>
+      </div>
+    </aside>
+  </main>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="/studio.js"></script>
+</body>
+</html>

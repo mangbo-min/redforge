@@ -11,3 +11,5 @@ path = "src/main.rs"
 
 [dependencies]
 redforge-core = { path = "../core" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"

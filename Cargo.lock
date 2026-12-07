@@ -79,6 +79,8 @@ name = "redforge-cli"
 version = "0.2.0"
 dependencies = [
  "redforge-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

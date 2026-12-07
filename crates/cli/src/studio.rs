@@ -1,0 +1,775 @@
+//! RedForge Studio：本地图形工作台。
+//!
+//! `redforge gui` 在 `127.0.0.1` 上启动一个只服务本机的 HTTP 面板，用浏览器
+//! 打开。它不引入任何前端构建链：HTML/CSS/JS 通过 `include_str!` 编进二进制，
+//! 后端直接调用 `redforge-core` 完成编译、物理构建和 `.schem` 导出。
+//!
+//! 选这个形态而不是原生窗口，是为了先把「编辑器 + 诊断 + 布局预览」这条闭环
+//! 做通；页面本身不依赖外部 CDN，之后要套 Tauri 或其他桌面壳时可以直接复用。
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use redforge_core::bitblast::BitDesign;
+use redforge_core::diag::{Diag, DiagBag, Level};
+use redforge_core::ir::{Direction, Netlist};
+use redforge_core::physical::build::{build as build_physical, lower_to_nand, Built, NandNetlist};
+use redforge_core::physical::PhysicalBlock;
+use redforge_core::{blast, compile_source, ExportOptions};
+
+const INDEX_HTML: &str = include_str!("../assets/studio.html");
+const STUDIO_CSS: &str = include_str!("../assets/studio.css");
+const STUDIO_JS: &str = include_str!("../assets/studio.js");
+
+/// 启动图形工作台。参数已经去掉 `gui` / `studio` 子命令本身。
+pub fn run(args: &[String]) -> ExitCode {
+    let mut port = 7878u16;
+    let mut open = true;
+    let mut root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--port" | "-p" => {
+                let Some(value) = args.get(i + 1) else {
+                    eprintln!("--port 需要一个端口号");
+                    return ExitCode::from(2);
+                };
+                match value.parse() {
+                    Ok(p) => {
+                        port = p;
+                        i += 2;
+                    }
+                    Err(_) => {
+                        eprintln!("端口号不合法: {value}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--no-open" => {
+                open = false;
+                i += 1;
+            }
+            "--dir" => {
+                let Some(value) = args.get(i + 1) else {
+                    eprintln!("--dir 需要一个目录");
+                    return ExitCode::from(2);
+                };
+                root = PathBuf::from(value);
+                i += 2;
+            }
+            "-h" | "--help" => {
+                help();
+                return ExitCode::SUCCESS;
+            }
+            other if other.starts_with("--port=") => {
+                let value = &other["--port=".len()..];
+                match value.parse() {
+                    Ok(p) => {
+                        port = p;
+                        i += 1;
+                    }
+                    Err(_) => {
+                        eprintln!("端口号不合法: {value}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            other if other.starts_with("--dir=") => {
+                root = PathBuf::from(&other["--dir=".len()..]);
+                i += 1;
+            }
+            other => {
+                eprintln!("未知参数 `{other}`");
+                help();
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let mut bound = None;
+    for offset in 0..20u16 {
+        let candidate = port.saturating_add(offset);
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", candidate)) {
+            bound = Some((listener, candidate));
+            break;
+        }
+    }
+    let Some((listener, port)) = bound else {
+        eprintln!("无法在 127.0.0.1:{port} 附近找到可用端口");
+        return ExitCode::from(1);
+    };
+
+    let url = format!("http://127.0.0.1:{port}/");
+    println!("RedForge Studio 已启动：{url}");
+    println!("项目目录：{}", root.display());
+    println!("按 Ctrl+C 停止。");
+    if open {
+        if let Err(e) = open_browser(&url) {
+            eprintln!("无法自动打开浏览器（{e}），请手动访问 {url}");
+        }
+    }
+
+    let root = Arc::new(root);
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(stream) => {
+                let root = Arc::clone(&root);
+                thread::spawn(move || handle(stream, root.as_path()));
+            }
+            Err(e) => eprintln!("[studio] 接受连接失败: {e}"),
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn help() {
+    eprintln!(
+        "redforge gui —— 本地图形工作台\n\
+         \n\
+         用法:\n\
+         \x20 redforge gui [--port N] [--no-open] [--dir DIR]\n\
+         \n\
+         \x20 --port N    监听端口（默认 7878，被占用时自动顺延）\n\
+         \x20 --no-open   不自动打开浏览器\n\
+         \x20 --dir DIR   项目目录（默认当前目录，用于读取 examples/）"
+    );
+}
+
+fn open_browser(url: &str) -> io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(url).spawn().map(|_| ())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open").arg(url).spawn().map(|_| ())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
+    {
+        let _ = url;
+        Ok(())
+    }
+}
+
+fn handle(mut stream: TcpStream, root: &Path) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let request = match read_request(&mut stream) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = write_response(&mut stream, json_response(400, &json!({ "error": e })));
+            return;
+        }
+    };
+    let response = route(&request, root);
+    if let Err(e) = write_response(&mut stream, response) {
+        eprintln!("[studio] 写响应失败: {e}");
+    }
+}
+
+struct Request {
+    method: String,
+    path: String,
+    query: String,
+    body: Vec<u8>,
+}
+
+struct Response {
+    status: u16,
+    content_type: &'static str,
+    body: Vec<u8>,
+}
+
+fn route(request: &Request, root: &Path) -> Response {
+    match (request.method.as_str(), request.path.as_str()) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            asset_response(INDEX_HTML.as_bytes(), "text/html; charset=utf-8")
+        }
+        ("GET", "/studio.css") => asset_response(STUDIO_CSS.as_bytes(), "text/css; charset=utf-8"),
+        ("GET", "/studio.js") => asset_response(
+            STUDIO_JS.as_bytes(),
+            "application/javascript; charset=utf-8",
+        ),
+        ("GET", "/api/health") => json_response(
+            200,
+            &json!({ "ok": true, "name": "redforge-studio", "version": env!("CARGO_PKG_VERSION") }),
+        ),
+        ("GET", "/api/examples") => json_response(200, &list_examples(root)),
+        ("GET", "/api/example") => example_response(request, root),
+        ("POST", "/api/compile") => compile_response(request),
+        ("POST", "/api/physical") => physical_response(request, root),
+        ("POST", "/api/save") => save_response(request, root),
+        ("GET", "/favicon.ico") => Response {
+            status: 204,
+            content_type: "text/plain",
+            body: Vec::new(),
+        },
+        _ => json_response(404, &json!({ "error": "not found" })),
+    }
+}
+
+fn list_examples(root: &Path) -> Value {
+    let mut names = Vec::new();
+    if let Ok(entries) = fs::read_dir(root.join("examples")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("rf") {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    names.push(stem.to_string());
+                }
+            }
+        }
+    }
+    names.sort();
+    json!(names)
+}
+
+fn example_response(request: &Request, root: &Path) -> Response {
+    let Some(raw) = query_param(&request.query, "name") else {
+        return json_response(400, &json!({ "error": "缺少 name 参数" }));
+    };
+    let Some(stem) = safe_stem(&raw) else {
+        return json_response(400, &json!({ "error": "非法示例名" }));
+    };
+    let path = root.join("examples").join(format!("{stem}.rf"));
+    match fs::read_to_string(&path) {
+        Ok(source) => json_response(200, &json!({ "name": stem, "source": source })),
+        Err(e) => json_response(
+            404,
+            &json!({ "error": format!("无法读取 {}: {e}", path.display()) }),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct SourceRequest {
+    source: String,
+    #[serde(default)]
+    top: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PhysicalRequest {
+    source: String,
+    #[serde(default)]
+    top: Option<String>,
+    #[serde(default = "default_true")]
+    save: bool,
+}
+
+#[derive(Deserialize)]
+struct SaveRequest {
+    name: String,
+    source: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn compile_response(request: &Request) -> Response {
+    let body: SourceRequest = match parse_json(request) {
+        Ok(v) => v,
+        Err(res) => return res,
+    };
+    let started = Instant::now();
+    let analysis = analyze(&body.source, body.top.as_deref());
+    let ok = !analysis.bag.has_errors() && analysis.nand.is_some();
+    json_response(
+        200,
+        &json!({
+            "ok": ok,
+            "diags": diags_json(&analysis.bag),
+            "stats": stats_json(&analysis),
+            "elapsedMs": started.elapsed().as_millis(),
+        }),
+    )
+}
+
+fn physical_response(request: &Request, root: &Path) -> Response {
+    let body: PhysicalRequest = match parse_json(request) {
+        Ok(v) => v,
+        Err(res) => return res,
+    };
+    let started = Instant::now();
+    let analysis = analyze(&body.source, body.top.as_deref());
+    let stats = stats_json(&analysis);
+    let diags = diags_json(&analysis.bag);
+    if analysis.bag.has_errors() || analysis.nand.is_none() {
+        return json_response(200, &json!({ "ok": false, "diags": diags, "stats": stats }));
+    }
+    let Some(design) = analysis.design.as_ref() else {
+        return json_response(
+            200,
+            &json!({
+                "ok": false,
+                "diags": diags,
+                "stats": stats,
+                "error": "位级展开没有产生可布线的设计",
+            }),
+        );
+    };
+
+    let build_started = Instant::now();
+    match build_physical(design) {
+        Err(e) => json_response(
+            200,
+            &json!({
+                "ok": false,
+                "diags": diags,
+                "stats": stats,
+                "error": format!("物理构建失败：{e}"),
+            }),
+        ),
+        Ok(built) => {
+            let size = built.grid.size();
+            let blocks = built.grid.blocks().count();
+            let mut saved = None;
+            let mut save_error = None;
+            if body.save {
+                match save_schematic(&built, &analysis.net, root) {
+                    Ok(path) => saved = Some(path.display().to_string()),
+                    Err(e) => save_error = Some(e),
+                }
+            }
+            json_response(
+                200,
+                &json!({
+                    "ok": true,
+                    "diags": diags,
+                    "stats": stats,
+                    "physical": {
+                        "size": size,
+                        "blocks": blocks,
+                        "nandCells": built.nand_cells,
+                        "inputs": built.inputs.len(),
+                        "outputs": built.outputs.len(),
+                        "saved": saved,
+                        "saveError": save_error,
+                        "buildMs": build_started.elapsed().as_millis(),
+                        "elapsedMs": started.elapsed().as_millis(),
+                    },
+                    "layers": layers_json(&built),
+                }),
+            )
+        }
+    }
+}
+
+fn save_response(request: &Request, root: &Path) -> Response {
+    let body: SaveRequest = match parse_json(request) {
+        Ok(v) => v,
+        Err(res) => return res,
+    };
+    let Some(stem) = safe_stem(&body.name) else {
+        return json_response(400, &json!({ "error": "文件名只能包含字母、数字、_ 和 -" }));
+    };
+    let dir = root.join("examples");
+    if let Err(e) = fs::create_dir_all(&dir) {
+        return json_response(
+            500,
+            &json!({ "error": format!("无法创建 {}: {e}", dir.display()) }),
+        );
+    }
+    let path = dir.join(format!("{stem}.rf"));
+    match fs::write(&path, body.source.as_bytes()) {
+        Ok(()) => json_response(
+            200,
+            &json!({ "ok": true, "name": stem, "path": path.display().to_string() }),
+        ),
+        Err(e) => json_response(
+            500,
+            &json!({ "error": format!("写入 {} 失败: {e}", path.display()) }),
+        ),
+    }
+}
+
+struct Analysis {
+    net: Netlist,
+    design: Option<BitDesign>,
+    nand: Option<NandNetlist>,
+    bag: DiagBag,
+}
+
+fn analyze(source: &str, top: Option<&str>) -> Analysis {
+    let (_, net, mut bag) = compile_source(source, top);
+    let mut design = None;
+    let mut nand = None;
+    if !bag.has_errors() {
+        let blasted = blast(&net, &mut bag);
+        if !bag.has_errors() {
+            match lower_to_nand(&blasted) {
+                Ok(n) => nand = Some(n),
+                Err(e) => bag.push(Diag::global_error("E4001", format!("NAND 降级失败：{e}"))),
+            }
+        }
+        design = Some(blasted);
+    }
+    Analysis {
+        net,
+        design,
+        nand,
+        bag,
+    }
+}
+
+fn diags_json(bag: &DiagBag) -> Value {
+    Value::Array(
+        bag.items
+            .iter()
+            .map(|d| {
+                let (line, col) = d.span.map(|s| (s.line, s.col)).unwrap_or((0, 0));
+                json!({
+                    "level": match d.level {
+                        Level::Error => "error",
+                        Level::Warning => "warning",
+                    },
+                    "code": d.code,
+                    "message": d.message,
+                    "line": line,
+                    "col": col,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn stats_json(analysis: &Analysis) -> Value {
+    json!({
+        "module": analysis.net.name,
+        "signals": analysis.net.values.len(),
+        "bitGates": analysis.design.as_ref().map(|d| d.gate_count()).unwrap_or(0),
+        "dffs": analysis.net.dff_count(),
+        "nandGates": analysis.nand.as_ref().map(|n| n.gates.len()),
+        "sequential": analysis.nand.as_ref().map(|n| n.sequential),
+        "inputs": port_list(&analysis.net, Direction::Input),
+        "outputs": port_list(&analysis.net, Direction::Output),
+    })
+}
+
+fn port_list(net: &Netlist, dir: Direction) -> Value {
+    Value::Array(
+        net.ports
+            .iter()
+            .filter(|p| p.dir == dir)
+            .map(|p| json!({ "name": p.name, "width": p.width }))
+            .collect(),
+    )
+}
+
+fn layers_json(built: &Built) -> Value {
+    let mut layers: BTreeMap<u32, Vec<Value>> = BTreeMap::new();
+    for (pos, block) in built.grid.blocks() {
+        layers
+            .entry(pos.y)
+            .or_default()
+            .push(json!([pos.x, pos.z, kind_of(block)]));
+    }
+    Value::Array(
+        layers
+            .into_iter()
+            .map(|(y, blocks)| json!({ "y": y, "blocks": blocks }))
+            .collect(),
+    )
+}
+
+fn kind_of(block: &PhysicalBlock) -> &'static str {
+    match block {
+        PhysicalBlock::Stone => "stone",
+        PhysicalBlock::Dust { .. } => "dust",
+        PhysicalBlock::Repeater { .. } => "repeater",
+        PhysicalBlock::Lever { .. } => "lever",
+        PhysicalBlock::RedstoneTorch { .. } | PhysicalBlock::RedstoneWallTorch { .. } => "torch",
+        PhysicalBlock::RedstoneLamp { .. } => "lamp",
+        PhysicalBlock::RedstoneBlock => "block",
+    }
+}
+
+fn save_schematic(built: &Built, net: &Netlist, root: &Path) -> Result<PathBuf, String> {
+    let dir = root.join("redforge-out");
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建 {}: {e}", dir.display()))?;
+    let stem = safe_stem(&net.name).unwrap_or_else(|| "design".to_string());
+    let path = dir.join(format!("{stem}.schem"));
+    let blocks = built.grid.blocks().count();
+    let mut opts = ExportOptions::new(format!("redforge_{stem}"));
+    opts.author = "RedForge Studio".to_string();
+    opts.description = format!(
+        "RedForge Studio 生成：{} NAND / {blocks} 方块",
+        built.nand_cells
+    );
+    opts.time_millis = Some(0);
+    let bytes = built
+        .grid
+        .to_sponge(&opts)
+        .map_err(|e| format!("导出 .schem 失败: {e}"))?;
+    fs::write(&path, &bytes).map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+    Ok(path)
+}
+
+fn parse_json<T: DeserializeOwned>(request: &Request) -> Result<T, Response> {
+    serde_json::from_slice(&request.body)
+        .map_err(|e| json_response(400, &json!({ "error": format!("请求 JSON 解析失败：{e}") })))
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if percent_decode(k) == key {
+            Some(percent_decode(v))
+        } else {
+            None
+        }
+    })
+}
+
+fn safe_stem(raw: &str) -> Option<String> {
+    let mut name = raw.trim();
+    if let Some(stripped) = name.strip_suffix(".rf") {
+        name = stripped;
+    }
+    if let Some(stripped) = name.strip_suffix(".schem") {
+        name = stripped;
+    }
+    if name.is_empty() || name.len() > 64 || name.starts_with('.') {
+        return None;
+    }
+    name.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        .then(|| name.to_string())
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = |c: u8| -> Option<u8> {
+                    match c {
+                        b'0'..=b'9' => Some(c - b'0'),
+                        b'a'..=b'f' => Some(c - b'a' + 10),
+                        b'A'..=b'F' => Some(c - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                if let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    out.push(high * 16 + low);
+                    i += 3;
+                    continue;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let header_end = loop {
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|e| format!("读取请求失败：{e}"))?;
+        if n == 0 {
+            return Err("连接在请求完成前关闭".to_string());
+        }
+        buffer.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = find_bytes(&buffer, b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buffer.len() > 64 * 1024 {
+            return Err("请求头过大".to_string());
+        }
+    };
+
+    let head = std::str::from_utf8(&buffer[..header_end])
+        .map_err(|_| "请求头不是合法的 UTF-8".to_string())?;
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().ok_or("缺少请求行")?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().ok_or("缺少请求方法")?.to_string();
+    let target = parts.next().ok_or("缺少请求路径")?.to_string();
+
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((key, value)) = line.split_once(':') {
+            if key.eq_ignore_ascii_case("content-length") {
+                content_length = value
+                    .trim()
+                    .parse()
+                    .map_err(|_| "Content-Length 不合法".to_string())?;
+            }
+        }
+    }
+    if content_length > 4 * 1024 * 1024 {
+        return Err("请求体超过 4 MB".to_string());
+    }
+
+    let mut body = buffer[header_end..].to_vec();
+    while body.len() < content_length {
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|e| format!("读取请求体失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(content_length);
+
+    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+    Ok(Request {
+        method,
+        path: percent_decode(path),
+        query: query.to_string(),
+        body,
+    })
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn asset_response(body: &[u8], content_type: &'static str) -> Response {
+    Response {
+        status: 200,
+        content_type,
+        body: body.to_vec(),
+    }
+}
+
+fn json_response(status: u16, value: &Value) -> Response {
+    let body =
+        serde_json::to_vec(value).unwrap_or_else(|_| br#"{"error":"serialize failed"}"#.to_vec());
+    Response {
+        status,
+        content_type: "application/json; charset=utf-8",
+        body,
+    }
+}
+
+fn write_response(stream: &mut TcpStream, response: Response) -> io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        response.status,
+        reason(response.status),
+        response.content_type,
+        response.body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&response.body)?;
+    stream.flush()
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        _ => "Unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn post(path: &str, body: &str) -> Request {
+        Request {
+            method: "POST".to_string(),
+            path: path.to_string(),
+            query: String::new(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn body_json(response: &Response) -> Value {
+        serde_json::from_slice(&response.body).expect("JSON response")
+    }
+
+    #[test]
+    fn percent_decodes_utf8_and_plus() {
+        assert_eq!(percent_decode("%E4%B8%AD+ok"), "中 ok");
+        assert_eq!(percent_decode("plain"), "plain");
+        assert_eq!(percent_decode("%zz"), "%zz");
+    }
+
+    #[test]
+    fn compile_endpoint_accepts_valid_source() {
+        let request = post(
+            "/api/compile",
+            r#"{"source":"module m(input a, output y) { assign y = ~a; }"}"#,
+        );
+        let response = route(&request, Path::new("."));
+        assert_eq!(response.status, 200);
+        let value = body_json(&response);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["stats"]["module"], "m");
+        assert!(value["stats"]["nandGates"].as_u64().unwrap() >= 1);
+    }
+
+    #[test]
+    fn compile_endpoint_reports_syntax_errors() {
+        let request = post("/api/compile", r#"{"source":"module m(input a"}"#);
+        let response = route(&request, Path::new("."));
+        assert_eq!(response.status, 200);
+        let value = body_json(&response);
+        assert_eq!(value["ok"], false);
+        assert!(!value["diags"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn save_rejects_path_traversal() {
+        let request = post(
+            "/api/save",
+            r#"{"name":"../evil","source":"module m() { }"}"#,
+        );
+        let response = route(&request, Path::new("."));
+        assert_eq!(response.status, 400);
+    }
+
+    #[test]
+    fn safe_stem_accepts_common_names() {
+        assert_eq!(safe_stem("counter1").as_deref(), Some("counter1"));
+        assert_eq!(safe_stem("my-design.rf").as_deref(), Some("my-design"));
+        assert!(safe_stem("../x").is_none());
+        assert!(safe_stem("a b").is_none());
+        assert!(safe_stem("").is_none());
+    }
+}

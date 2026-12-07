@@ -6,7 +6,11 @@
 //!   redforge map    <file.rf> [--top NAME]   技术映射到标准单元
 //!   redforge layout <file.rf> [--top NAME]   映射并布局布线
 //!   redforge export <file.rf> [-o OUT]       导出 .litematic / .schem 结构文件
+//!   redforge physical <file.rf> [-o OUT]       导出真实红石 .schem
+//!   redforge gui      [--port N] [--no-open]   打开图形工作台（本地 Web 面板）
 //!   redforge ast    <file.rf>                打印 AST（调试）
+
+mod studio;
 
 use std::env;
 use std::fs;
@@ -34,6 +38,11 @@ fn main() -> ExitCode {
     if args.is_empty() {
         usage();
         return ExitCode::from(2);
+    }
+
+    // 图形工作台不需要源文件参数，单独分发；其余命令保持原有路径校验。
+    if args[0] == "gui" || args[0] == "studio" {
+        return studio::run(&args[1..]);
     }
 
     let Cli {
@@ -557,6 +566,7 @@ fn usage() {
          \x20 redforge layout <file.rf> [--top NAME]\n\
          \x20 redforge export <file.rf> [--top NAME] [-o OUT.(litematic|schem)]\n\
          \x20 redforge physical <file.rf> [--top NAME] [-o OUT.schem]  真实红石电路\n\
+         \x20 redforge gui      [--port N] [--no-open] [--dir DIR]   图形工作台\n\
          \x20 redforge ast    <file.rf>\n\
          \n\
          退出码: 0 成功 / 1 存在错误 / 2 用法或读取失败"

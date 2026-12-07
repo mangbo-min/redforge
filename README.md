@@ -5,13 +5,17 @@
 
 红石专用 DSL 的一站式开发工具。目标是把逻辑代码直接编译为可在 Minecraft 中使用的红石电路结构。
 
-> 当前状态：**M4 时序逻辑自动生成（完成）**。在 M3-c 组合逻辑的基础上，M4 打通了
-> 真实 D 触发器、时序网表布线、仓库内逐 tick 仿真与 CLI 物理导出。
-> `register1`（异步复位寄存器）**官方 1.20.4 3/3**、`counter1`（同步复位翻转计数器）
-> **官方 2/2**、`dff_simple`（无复位 DFF）**官方 2/2**；`reset_rails` 诊断板 MCHPRS 8/8。
+> 当前状态：**M5-a 图形工作台（可用，开发中）**。在 M4 时序逻辑的基础上，
+> `redforge gui` 现在会启动一个只服务本机的图形面板：代码编辑器、诊断跳转、
+> 统计、真实物理布局预览，一条命令就能把 DSL 编译并导出 `.schem`。
+>
+> M4 验收仍以官方 1.20.4 为准：`register1`（异步复位寄存器）**3/3**、
+> `counter1`（同步复位翻转计数器）**2/2**、`dff_simple`（无复位 DFF）**2/2**；
+> `reset_rails` 诊断板 MCHPRS 8/8。
 >
 > 边界：异步复位 + 自反馈的复位轨在贪心 A* 下可能布出短路，2 位计数器在现有线性
-> 布局下布不通；这些是真实布线边界，已写入技术报告。
+> 布局下布不通；这些是真实布线边界，已写入技术报告。图形工作台目前是本地 Web
+> 面板，不是原生窗口；MCP / AI 面板排在 M6。
 
 ## 目录结构
 
@@ -36,7 +40,9 @@ redforge/
 │   │   ├── src/physical/sim.rs    逐 tick 网表仿真
 │   │   ├── src/nbt.rs             自研 NBT 读写
 │   │   └── src/export.rs          `.litematic` / `.schem` 导出
-│   └── cli/            命令行入口 `redforge`（含 `physical` 物理导出）
+│   └── cli/            命令行入口 `redforge`（含 `physical` 与 `gui`）
+│       ├── src/studio.rs  本地图形工作台 HTTP 服务
+│       └── assets/        内嵌的编辑器页面（HTML/CSS/JS，无外部 CDN）
 ├── examples/           可运行的 DSL 示例
 │   ├── adder8.rf       8 位行波进位加法器（组合）
 │   ├── xor1.rf         2 输入异或（自动生成红石）
@@ -49,13 +55,15 @@ redforge/
 │   ├── reset_rails.rf  复位轨诊断电路
 │   └── password_lock.rf 序列密码锁（时序 + 异步复位）
 ├── docs/
-│   ├── adr/            架构决策记录（含 ADR-0005 物理布线、ADR-0006 时序与仿真）
+│   ├── adr/            架构决策记录（ADR-0005 物理布线 / 0006 时序与仿真 / 0007 图形工作台）
 │   ├── technical-report-m3b.md    M3-b 技术报告
 │   ├── announcement-v0.2.0-m3b.md M3-b 发布说明
 │   ├── technical-report-m3c.md    M3-c 技术报告
 │   ├── announcement-v0.2.0-m3c.md M3-c 发布说明
 │   ├── technical-report-m4.md     M4 技术报告
-│   └── announcement-v0.2.0-m4.md  M4 发布说明
+│   ├── announcement-v0.2.0-m4.md  M4 发布说明
+│   ├── technical-report-m5a.md    M5-a 图形工作台技术报告
+│   └── announcement-v0.2.0-m5a.md M5-a 发布说明
 └── .github/workflows/  CI：fmt → clippy → test
 ```
 
@@ -74,6 +82,7 @@ cargo run -p redforge-cli -- layout examples/adder8.rf
 cargo run -p redforge-cli -- export examples/adder8.rf -o adder8.litematic
 cargo run -p redforge-cli -- export examples/adder8.rf -o adder8.schem
 cargo run -p redforge-cli -- physical examples/counter1.rf -o counter1.schem
+cargo run -p redforge-cli -- gui
 cargo run -p redforge-cli -- ast    examples/adder8.rf
 
 # 从 DSL 直接生成真实红石 .schem 与 harness spec
@@ -192,6 +201,30 @@ redforge physical examples/counter1.rf  -o counter1.schem
 细节见 [M4 技术报告](docs/technical-report-m4.md) 与
 [ADR-0006](docs/adr/0006-sequential-and-simulation.md)。
 
+## 图形工作台（M5-a）
+
+一条命令启动本地面板：
+
+```powershell
+redforge gui
+# 或
+cargo run -p redforge-cli -- gui
+```
+
+- 只监听 `127.0.0.1`，默认端口 `7878`；`--port` 换端口，`--no-open` 不自动开浏览器。
+- 左侧加载 `examples/` 下的 `.rf`，中间是带语法高亮、行号和 Ctrl+Enter 的编辑器。
+- **编译**：诊断可按行跳转；统计显示模块、信号、位级门、DFF、NAND 与端口。
+- **物理构建**：真实布局布线，右侧按 Y 层查看方块、可叠加全层；`.schem` 写入
+  `redforge-out/`。
+- 页面资源全部内嵌，不依赖 CDN 或 npm；后端直接调用 `redforge-core`。
+- Ctrl+S 把当前源码保存到 `examples/`。
+
+已知限制：目前是单文件编辑，还没有多文件工程、波形面板和 AI 对话；这些排在
+M5-b / M6。
+
+细节见 [M5-a 技术报告](docs/technical-report-m5a.md) 与
+[ADR-0007](docs/adr/0007-local-web-studio.md)。
+
 ## 结构可视化导出（M3-a，保留）
 
 `redforge export` 当前输出的是**结构可视化**文件，用来看布局、层数、密度和拓扑，
@@ -279,7 +312,9 @@ node vanilla\features.js
 - [x] M3-b 真实红石单元模板与合法换层规则
 - [x] M3-c 组合逻辑自动生成：DSL → NAND → 自动布局布线，三块板原版验收
 - [x] M4 时序单元（DFF / 时钟 / 复位）、时序网表布线、逐 tick 仿真、CLI 物理导出
-- [ ] M5 MCP Server + AI 集成：把编译、映射、布局、验证、导出、harness
+- [x] M5-a 图形工作台：本地编辑器、诊断跳转、统计、真实布局预览、一条命令导出
+- [ ] M5-b 工作台增强：多文件工程、波形/输入激励面板、失败定位与重跑
+- [ ] M6 MCP Server + AI 集成：把编译、映射、布局、验证、导出、harness
       暴露为 MCP 工具，让 AI 能写 DSL、读诊断、跑原版验收并自动修复
 
 ## 设计文档
@@ -290,6 +325,9 @@ node vanilla\features.js
 - [v0.2.0-m3c 发布说明](docs/announcement-v0.2.0-m3c.md)
 - [M4 技术报告](docs/technical-report-m4.md)
 - [v0.2.0-m4 发布说明](docs/announcement-v0.2.0-m4.md)
+- [M5-a 图形工作台技术报告](docs/technical-report-m5a.md)
+- [v0.2.0-m5a 发布说明](docs/announcement-v0.2.0-m5a.md)
+- [ADR-0007 本地 Web 工作台](docs/adr/0007-local-web-studio.md)
 - [架构决策记录](docs/adr/)
 - 完整方案书见桌面 `红石专用代码编辑器开发方案书_v1.0.docx`
 
