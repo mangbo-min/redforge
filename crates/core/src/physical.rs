@@ -25,6 +25,7 @@ pub mod adder;
 pub mod build;
 pub mod cells;
 pub mod route;
+pub mod sim;
 
 /// 物理方块坐标；`y` 竖直向上。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

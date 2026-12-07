@@ -1,0 +1,14 @@
+// 示例：不带复位的 1 位 D 触发器（上升沿）
+module dff_simple (
+  input  d,
+  input  clk,
+  output q
+) {
+  reg r;
+
+  always @(posedge clk) {
+    r <= d;
+  }
+
+  assign q = r;
+}

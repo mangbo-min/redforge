@@ -1,0 +1,17 @@
+// 示例：1 位寄存器（上升沿 + 异步低有效复位）
+// 用于 M4 时序物理后端的验收：D 在时钟上升沿被锁存，其余时间保持不变。
+module register1 (
+  input  d,
+  input  clk,
+  input  rst_n,
+  output q
+) {
+  reg r;
+
+  always @(posedge clk or negedge rst_n) {
+    if (!rst_n) r <= 1'b0;
+    else r <= d;
+  }
+
+  assign q = r;
+}

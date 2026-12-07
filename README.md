@@ -5,14 +5,13 @@
 
 红石专用 DSL 的一站式开发工具。目标是把逻辑代码直接编译为可在 Minecraft 中使用的红石电路结构。
 
-> 当前状态：**M3-c 组合逻辑自动生成（完成）**。DSL 前端、位级展开、NAND 降级、
-> 自动布局布线，以及 `.schem` 导出均已打通。三块完全由 DSL 生成的组合电路
-> （`xor1` / `parity3` / `full_adder`）在**官方 Minecraft 1.20.4 服务端**上
-> 4/4、8/8、8/8 全部正确，MCHPRS 快速回归 18/18 符合预期。
+> 当前状态：**M4 时序逻辑自动生成（完成）**。在 M3-c 组合逻辑的基础上，M4 打通了
+> 真实 D 触发器、时序网表布线、仓库内逐 tick 仿真与 CLI 物理导出。
+> `register1`（异步复位寄存器）**官方 1.20.4 3/3**、`counter1`（同步复位翻转计数器）
+> **官方 2/2**、`dff_simple`（无复位 DFF）**官方 2/2**；`reset_rails` 诊断板 MCHPRS 8/8。
 >
-> 边界：当前物理后端只覆盖**组合逻辑**；DFF / 时序、CLI 集成与大规模性能仍是
-> 下一步。`redforge export` 仍输出结构可视化，真实红石导出走 `redforge-core`
-> 的 examples / API。
+> 边界：异步复位 + 自反馈的复位轨在贪心 A* 下可能布出短路，2 位计数器在现有线性
+> 布局下布不通；这些是真实布线边界，已写入技术报告。
 
 ## 目录结构
 
@@ -33,23 +32,30 @@ redforge/
 │   │   ├── src/physical/cells.rs  可复用真实红石单元模板
 │   │   ├── src/physical/route.rs  A* 布线、桥/阶梯、中继器插入
 │   │   ├── src/physical/adder.rs  9 门全加器验收电路
-│   │   ├── src/physical/build.rs  DSL → NAND → 自动布局布线
+│   │   ├── src/physical/build.rs  DSL → NAND → 自动布局布线（含 DFF 降级）
+│   │   ├── src/physical/sim.rs    逐 tick 网表仿真
 │   │   ├── src/nbt.rs             自研 NBT 读写
 │   │   └── src/export.rs          `.litematic` / `.schem` 导出
-│   └── cli/            命令行入口 `redforge`
+│   └── cli/            命令行入口 `redforge`（含 `physical` 物理导出）
 ├── examples/           可运行的 DSL 示例
 │   ├── adder8.rf       8 位行波进位加法器（组合）
 │   ├── xor1.rf         2 输入异或（自动生成红石）
 │   ├── parity3.rf      3 位奇偶校验（自动生成红石）
 │   ├── full_adder.rf   1 位全加器（自动生成红石）
 │   ├── seven_seg.rf    七段数码管译码（组合 always + case）
+│   ├── register1.rf    1 位寄存器（时序 + 异步复位）
+│   ├── counter1.rf     1 位翻转计数器（时序 + 同步复位）
+│   ├── dff_simple.rf   最简 D 触发器（逐边沿捕获/保持）
+│   ├── reset_rails.rf  复位轨诊断电路
 │   └── password_lock.rf 序列密码锁（时序 + 异步复位）
 ├── docs/
-│   ├── adr/            架构决策记录（含 ADR-0005 物理布线）
+│   ├── adr/            架构决策记录（含 ADR-0005 物理布线、ADR-0006 时序与仿真）
 │   ├── technical-report-m3b.md    M3-b 技术报告
 │   ├── announcement-v0.2.0-m3b.md M3-b 发布说明
 │   ├── technical-report-m3c.md    M3-c 技术报告
-│   └── announcement-v0.2.0-m3c.md M3-c 发布说明
+│   ├── announcement-v0.2.0-m3c.md M3-c 发布说明
+│   ├── technical-report-m4.md     M4 技术报告
+│   └── announcement-v0.2.0-m4.md  M4 发布说明
 └── .github/workflows/  CI：fmt → clippy → test
 ```
 
@@ -67,6 +73,7 @@ cargo run -p redforge-cli -- map    examples/adder8.rf
 cargo run -p redforge-cli -- layout examples/adder8.rf
 cargo run -p redforge-cli -- export examples/adder8.rf -o adder8.litematic
 cargo run -p redforge-cli -- export examples/adder8.rf -o adder8.schem
+cargo run -p redforge-cli -- physical examples/counter1.rf -o counter1.schem
 cargo run -p redforge-cli -- ast    examples/adder8.rf
 
 # 从 DSL 直接生成真实红石 .schem 与 harness spec
@@ -120,10 +127,11 @@ cargo run -p redforge-core --example physical_fanout   -- ..\redstone-harness\sc
 | 官方 1.20.4 服务端 | 自动生成 `xor1` / `parity3` / `full_adder` | **4/4 · 8/8 · 8/8** |
 | 官方 1.20.4 服务端 | NAND 单元 4 种输入组合 | **4/4** |
 | 官方 1.20.4 服务端 | QC / 更新顺序 / 0-tick / 烧毁 / 锁存 | **16/16** |
-| MCHPRS v0.5.3 | 18 个 spec（16 正例 + 2 负例） | **18/18 符合预期** |
+| MCHPRS v0.5.3 | 22 个 spec（20 正例 + 2 负例） | **22/22 符合预期** |
 
-细节见 [技术报告](docs/technical-report-m3b.md) 与
-[ADR-0005](docs/adr/0005-physical-routing.md)。
+细节见 [M3-b 技术报告](docs/technical-report-m3b.md)、
+[M3-c 技术报告](docs/technical-report-m3c.md) 与 [M4 技术报告](docs/technical-report-m4.md)，
+以及 [ADR-0005](docs/adr/0005-physical-routing.md) / [ADR-0006](docs/adr/0006-sequential-and-simulation.md)。
 
 ## DSL 自动生成（M3-c）
 
@@ -133,7 +141,7 @@ M3-c 把物理后端从“手写坐标”推进到“通用组合逻辑”：
 - 自动布局：每个门独占一列，按拓扑顺序排布；多组 `pitch` 配置失败后自动换更宽通道。
 - 自动布线：24 轮确定性网络顺序 + 行代价带，任一轮全部布通即接受；同一输入结果可复现。
 - 输出引线：单元端口 → 中继器（恢复满功率 15）→ 路由源；输出灯前保证直通。
-- 时序单元不静默忽略：遇到 DFF 明确报 `SequentialUnsupported`。
+- 时序单元不再被静默忽略：M4 起 DFF 降级为 9 门主从 DFF（见下文「时序逻辑」）。
 
 三块验收板完全由 DSL 生成，没有手写坐标：
 
@@ -152,6 +160,37 @@ cargo run -p redforge-core --example physical_from_dsl -- examples/xor1.rf `
 ```
 
 细节见 [M3-c 技术报告](docs/technical-report-m3c.md)。
+
+## 时序逻辑（M4）
+
+M4 把物理后端扩展到**时序电路**：
+
+- **真实 DFF**：NAND 主从门控 D 锁存器，每级 4 门 + 1 个 `!clk`，共 9 个 NAND。
+- **异步复位**直接压到两级低有效 `s/r` 轨，复位释放后不会漏出旧值。
+- **时序网表布线**：线性布局 + `per_row` 折行，缩短反馈线并适配 MCHPRS plot。
+- **逐 tick 仿真**（`physical::sim`）：就地更新 NAND，非法振荡明确报错。
+- **CLI 物理导出**：`redforge physical` 直接产出可运行的真实红石 `.schem`。
+
+验收电路与结果：
+
+| 电路 | 类型 | 尺寸（X×Y×Z） | 方块 | MCHPRS | 官方 1.20.4 |
+| --- | --- | --- | --- | --- | --- |
+| `register1` | 1 位寄存器 + 异步复位 | 175×4×24 | 3212 | **3/3** | **3/3** |
+| `counter1` | 1 位翻转计数器 + 同步复位 | 223×4×17 | 2495 | **2/2** | **2/2** |
+| `dff_simple` | 无复位 DFF，逐边沿捕获/保持 | 159×4×13 | 1207 | **2/2** | **2/2** |
+| `reset_rails` | 13 门复位轨诊断 | 223×4×13 | 2197 | **8/8** | 诊断板 |
+
+```powershell
+redforge physical examples/register1.rf -o register1.schem
+redforge physical examples/counter1.rf  -o counter1.schem
+```
+
+已知边界（详见技术报告 §7）：异步复位 + 自反馈的复位轨可能被贪心 A* 布出短路，
+因此计数器用同步复位验收；2 位计数器在现有线性布局下布不通。最终裁决仍是官方
+1.20.4 服务端。
+
+细节见 [M4 技术报告](docs/technical-report-m4.md) 与
+[ADR-0006](docs/adr/0006-sequential-and-simulation.md)。
 
 ## 结构可视化导出（M3-a，保留）
 
@@ -187,10 +226,11 @@ cargo run -p redforge-core --example physical_from_dsl -- examples/xor1.rf `
 | 位级展开（加法 / 比较 / 移位 / ≤16 位乘法） | ✅ |
 | 标准单元库加载（JSON）与技术映射 | ✅ |
 | 层次化布局 + 三维网格布线（结构可视化） | ✅ |
-| 真实红石物理布线（支撑 / 阶梯 / 桥 / 中继器） | ✅（组合逻辑自动生成） |
+| 真实红石物理布线（支撑 / 阶梯 / 桥 / 中继器） | ✅（组合 + 时序自动生成） |
 | DSL → NAND 降级、常量折叠、门复用 | ✅（M3-c） |
-| 物理导出的 CLI 集成 | ⏳ 下一步 |
-| 时序单元（DFF / 时钟 / 复位）的真实红石布线 | ⏳ M4 |
+| 物理导出的 CLI 集成（`redforge physical`） | ✅（M4） |
+| 时序单元（DFF / 时钟 / 复位）的真实红石布线 | ✅（M4，见技术报告边界） |
+| 逐 tick 网表仿真 | ✅（M4） |
 | `cell` 标准单元实例化 | ⏳ 后续 |
 | `for` 循环 / 函数调用 | ⏳ 后续 |
 | 多模块层次化实例化 | ⏳ 后续 |
@@ -211,6 +251,9 @@ CI 执行：`cargo fmt --check` → `cargo clippy -D warnings` → `cargo test`�
 ```powershell
 # MCHPRS 快速回归（含 2 个负例，防止“只会 PASS”的假 harness）
 node run_all.js
+node run_spec.js specs/register1.json
+node run_spec.js specs/counter1.json
+node run_spec.js specs/reset_rails.json
 
 # 官方 1.20.4 最终裁决
 node vanilla\run_vanilla_spec.js specs\auto_xor1.json      --base 5000,-60,5000
@@ -218,6 +261,8 @@ node vanilla\run_vanilla_spec.js specs\auto_parity3.json   --base 6000,-60,6000
 node vanilla\run_vanilla_spec.js specs\auto_full_adder.json --base 4000,-60,4000
 node vanilla\run_vanilla_spec.js specs\full_adder.json     --base 7000,-60,7000
 node vanilla\run_vanilla_spec.js specs\nand_cell.json      --base 8000,-60,8000
+node vanilla\run_vanilla_spec.js specs\register1.json      --base 3000,-60,3000
+node vanilla\run_vanilla_spec.js specs\counter1.json       --base 3100,-60,3100
 node vanilla\features.js
 ```
 
@@ -233,7 +278,7 @@ node vanilla\features.js
 - [x] M3-a `.litematic` / `.schem` 结构可视化导出
 - [x] M3-b 真实红石单元模板与合法换层规则
 - [x] M3-c 组合逻辑自动生成：DSL → NAND → 自动布局布线，三块板原版验收
-- [ ] M4 时序单元（DFF / 时钟 / 复位）与仓库内事件驱动仿真 / 波形
+- [x] M4 时序单元（DFF / 时钟 / 复位）、时序网表布线、逐 tick 仿真、CLI 物理导出
 - [ ] M5 MCP Server + AI 集成：把编译、映射、布局、验证、导出、harness
       暴露为 MCP 工具，让 AI 能写 DSL、读诊断、跑原版验收并自动修复
 
@@ -243,6 +288,8 @@ node vanilla\features.js
 - [v0.2.0-m3b 发布说明](docs/announcement-v0.2.0-m3b.md)
 - [M3-c 技术报告](docs/technical-report-m3c.md)
 - [v0.2.0-m3c 发布说明](docs/announcement-v0.2.0-m3c.md)
+- [M4 技术报告](docs/technical-report-m4.md)
+- [v0.2.0-m4 发布说明](docs/announcement-v0.2.0-m4.md)
 - [架构决策记录](docs/adr/)
 - 完整方案书见桌面 `红石专用代码编辑器开发方案书_v1.0.docx`
 

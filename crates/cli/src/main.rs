@@ -12,12 +12,14 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use redforge_core::diag::Diag;
 use redforge_core::ir::Direction;
+use redforge_core::physical::build::{build as build_physical, lower_to_nand};
 use redforge_core::{
-    compile_source, export_litematic, export_sponge, synthesize, synthesize_layout, ExportOptions,
-    Layout, Level, MappedDesign, Netlist,
+    blast, compile_source, export_litematic, export_sponge, synthesize, synthesize_layout,
+    ExportOptions, Layout, Level, MappedDesign, Netlist,
 };
 
 struct Cli {
@@ -61,6 +63,7 @@ fn main() -> ExitCode {
         "map" | "synth" => run_map(&path, &src, top.as_deref()),
         "layout" | "place" => run_layout(&path, &src, top.as_deref()),
         "export" => run_export(&path, &src, top.as_deref(), out.as_deref()),
+        "physical" | "phys" => run_physical(&path, &src, top.as_deref(), out.as_deref()),
         other => {
             eprintln!("未知命令 `{}`", other);
             usage();
@@ -269,6 +272,155 @@ fn run_export(path: &str, src: &str, top: Option<&str>, out: Option<&str>) -> bo
     }
 }
 
+/// 物理后端：编译 → 位级展开 → NAND 降级 → 真实红石布局布线 → `.schem`。
+///
+/// 与 `export` 的区别：`export` 输出的是「标准单元占位方块」的结构示意，
+/// 这里输出的是**可以直接放进 Minecraft 运行**的真实红石电路（红石线、
+/// 中继器、红石火把、拉杆、红石灯）。时序设计会被降级成 NAND 主从 DFF。
+fn run_physical(path: &str, src: &str, top: Option<&str>, out: Option<&str>) -> bool {
+    let (modules, net, mut bag) = compile_source(src, top);
+    print_diags(path, &bag.items);
+    if bag.has_errors() {
+        return false;
+    }
+    let _ = modules;
+    let design = blast(&net, &mut bag);
+    print_diags(path, &bag.items);
+    if bag.has_errors() {
+        return false;
+    }
+
+    let nand = match lower_to_nand(&design) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("NAND 降级失败: {e}");
+            return false;
+        }
+    };
+
+    println!(
+        "[physical] {} 位级门 → {} NAND{}，开始自动布局布线（大板可能需要 1–3 分钟，请稍候）…",
+        design.gate_count(),
+        nand.gates.len(),
+        if nand.sequential {
+            "（含时序反馈）"
+        } else {
+            ""
+        }
+    );
+    let route_start = Instant::now();
+    let built = match build_physical(&design) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("物理构建失败: {e}");
+            return false;
+        }
+    };
+    println!(
+        "[physical] 布线完成，用时 {:.1}s",
+        route_start.elapsed().as_secs_f64()
+    );
+
+    let size = built.grid.size();
+    let blocks = built.grid.blocks().count();
+    let [sx, sy, sz] = size;
+
+    println!("模块      : {}", net.name);
+    println!("位级门数  : {}", design.gate_count());
+    println!("NAND 门数 : {}", nand.gates.len());
+    println!("触发器    : {}", net.dff_count());
+    println!(
+        "时序网表  : {}",
+        if nand.sequential {
+            "是（含反馈）"
+        } else {
+            "否（纯组合）"
+        }
+    );
+    println!("物理尺寸  : {sx} x {sy} x {sz}（x, y, z）");
+    println!("方块总数  : {blocks}");
+    println!(
+        "输入 / 输出: {} / {}",
+        built.inputs.len(),
+        built.outputs.len()
+    );
+    println!();
+
+    // 规模 / 高度 / 版本边界检查。MCHPRS 默认 plot 约 512 格见方，
+    // 超出的板子会被裁掉；原版世界高度 384，但物理后端只用到 y≤3。
+    println!("边界检查:");
+    let mut hard_error = false;
+    const MAX_PLOT: u32 = 512;
+    if sx > MAX_PLOT || sz > MAX_PLOT {
+        println!(
+            "  警告: 板面 {sx}x{sz} 超过 MCHPRS 默认 {MAX_PLOT} 格 plot，粘贴会被裁切；请放大 plot 或分段。"
+        );
+    } else {
+        println!("  板面: 在 {MAX_PLOT} 格 plot 内");
+    }
+    if sy > 256 {
+        println!("  错误: 高度 {sy} 超过原版世界上限 256。");
+        hard_error = true;
+    } else {
+        println!("  高度: {sy} 层，在安全范围内");
+    }
+    println!(
+        "  版本: Sponge v3，DataVersion {}（1.20.x 可加载）",
+        redforge_core::export::DATA_VERSION_1_20
+    );
+    if nand.sequential {
+        println!("  仿真: 时序设计需用 harness 逐 tick 验证，不能只靠真值表。");
+    }
+    println!();
+    if hard_error {
+        return false;
+    }
+
+    let out = out.map(PathBuf::from).unwrap_or_else(|| {
+        let mut p = PathBuf::from(path);
+        p.set_extension("schem");
+        p
+    });
+    let mut opts = ExportOptions::new(format!("redforge_{}", net.name));
+    opts.author = "RedForge".to_string();
+    opts.description = format!(
+        "RedForge 物理电路：{} NAND / {} 方块（由 {} 自动生成）",
+        nand.gates.len(),
+        blocks,
+        path
+    );
+    // 固定时间戳，保证同一份 DSL 每次导出的字节完全一致。
+    opts.time_millis = Some(0);
+
+    let bytes = match built.grid.to_sponge(&opts) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("导出 .schem 失败: {e}");
+            return false;
+        }
+    };
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                eprintln!("创建目录 {}: {e}", parent.display());
+                return false;
+            }
+        }
+    }
+    match fs::write(&out, &bytes) {
+        Ok(()) => {
+            println!("导出格式  : Sponge v3 (.schem)");
+            println!("导出文件  : {}", out.display());
+            println!("文件大小  : {} 字节", bytes.len());
+            true
+        }
+        Err(e) => {
+            eprintln!("无法写入 {}: {e}", out.display());
+            false
+        }
+    }
+}
+
 fn print_diags(path: &str, items: &[Diag]) {
     for d in items {
         let level = match d.level {
@@ -404,6 +556,7 @@ fn usage() {
          \x20 redforge map    <file.rf> [--top NAME]\n\
          \x20 redforge layout <file.rf> [--top NAME]\n\
          \x20 redforge export <file.rf> [--top NAME] [-o OUT.(litematic|schem)]\n\
+         \x20 redforge physical <file.rf> [--top NAME] [-o OUT.schem]  真实红石电路\n\
          \x20 redforge ast    <file.rf>\n\
          \n\
          退出码: 0 成功 / 1 存在错误 / 2 用法或读取失败"

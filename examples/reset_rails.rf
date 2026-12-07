@@ -1,0 +1,15 @@
+// 诊断：单独把 DFF 的复位门控拆成组合逻辑，验证 NAND 宏在长距离布线下
+// 仍能正确计算 s_in / r_in。
+module reset_rails (
+  input  d,
+  input  clk,
+  input  rst_n,
+  output s_in,
+  output r_in
+) {
+  wire nclk = ~clk;
+  wire s = ~(d & nclk);
+  wire r = ~(s & nclk);
+  assign s_in = s | ~rst_n;
+  assign r_in = r & rst_n;
+}

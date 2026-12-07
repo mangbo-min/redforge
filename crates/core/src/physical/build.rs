@@ -10,16 +10,18 @@
 //! 3. 输入拉杆、输出红石灯和电源由构建器统一生成，返回带坐标的端口表，
 //!    harness 可以直接据此生成 spec。
 //!
-//! 限制：只接受组合逻辑。含 `Dff` 的设计会返回
-//! [`BuildError::SequentialUnsupported`]；时序电路要等 M4。
+//! 限制：M4 起 `Dff` 会展开成主从两级门控 D 锁存器。锁存器由两个交叉
+//! 耦合 NAND 组成，因此展开后的网表允许**反馈环**；线性布局按门序号摆放，
+//! 反馈线由同一个 A* 路由器回绕。含时序单元的网表不使用按逻辑层分列的布局，
+//! 因为那需要无环拓扑序。
 //!
 //! 物理正确性仍由 [`PhysicalGrid::verify`] 兜底，逻辑正确性由
-//! [`NandNetlist::eval`] 和 harness 的真值表共同验证。
+//! [`NandNetlist::eval`]（组合）和 harness 的逐 tick 序列（时序）共同验证。
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use crate::bitblast::{BitDesign, BitDriver, BitOp};
+use crate::bitblast::{BitDesign, BitDriver, BitGate, BitOp};
 
 use super::cells::{CellInstance, CellTemplate};
 use super::route::{insert_tree_repeaters, route_tree_checked, RouteOptions};
@@ -110,20 +112,28 @@ pub struct OutputBit {
     pub signal: Signal,
 }
 
-/// 只含 NAND 的组合网表。
+/// 只含 NAND 的网表。时序设计降级后会包含反馈环。
 #[derive(Debug, Clone, Default)]
 pub struct NandNetlist {
     pub name: String,
     pub inputs: Vec<InputBit>,
     pub outputs: Vec<OutputBit>,
     pub gates: Vec<NandGate>,
+    /// 是否包含 `Dff` 展开出的反馈网络。
+    pub sequential: bool,
 }
 
 impl NandNetlist {
     /// 按输入向量求值，返回输出位（顺序与 [`Self::outputs`] 一致）。
     ///
     /// 纯逻辑求值，不涉及红石时序；用于验证降级本身是否等价。
+    ///
+    /// 只适用于组合网表。时序网表含反馈环，需要逐 tick 仿真，见 harness。
     pub fn eval(&self, inputs: &[bool]) -> Vec<bool> {
+        assert!(
+            !self.sequential,
+            "eval() 只适用于组合网表；时序网表请用 harness 逐 tick 验证"
+        );
         assert_eq!(
             inputs.len(),
             self.inputs.len(),
@@ -243,7 +253,7 @@ impl<'a> Lowerer<'a> {
             None => return Ok(Signal::Const(false)),
         };
         if gate.op == BitOp::Dff {
-            return Err(BuildError::SequentialUnsupported { gate: gate.name });
+            return self.materialize_dff(gi, &gate);
         }
         let mut args = Vec::with_capacity(gate.args.len());
         for id in &gate.args {
@@ -253,7 +263,7 @@ impl<'a> Lowerer<'a> {
             BitOp::Not => 1,
             BitOp::And | BitOp::Or | BitOp::Xor => 2,
             BitOp::Mux => 3,
-            BitOp::Dff => 1,
+            BitOp::Dff => 2,
         };
         if args.len() != arity {
             return Err(BuildError::BadArity {
@@ -287,7 +297,7 @@ impl<'a> Lowerer<'a> {
                 let t2 = self.nand(ns, args[2]);
                 self.nand(t1, t2)
             }
-            BitOp::Dff => unreachable!("Dff is rejected above"),
+            BitOp::Dff => unreachable!("Dff is expanded before this match"),
         };
         self.gate_signal.insert(gi, sig);
         Ok(sig)
@@ -328,6 +338,144 @@ impl<'a> Lowerer<'a> {
                 self.out.gates.push(NandGate { a, b: a });
                 self.cache.insert(key, gi);
                 Signal::Gate(gi)
+            }
+        }
+    }
+
+    /// 把 `Dff` 展开成主从两级门控 D 锁存器。
+    ///
+    /// 每级锁存器四个 NAND：
+    ///
+    /// ```text
+    /// s = NAND(d, en)        // 低有效置位
+    /// r = NAND(s, en)        // 低有效复位；en=1 时 r = d
+    /// q = NAND(s, qb)
+    /// qb = NAND(r, q)
+    /// ```
+    ///
+    /// `en=1` 时 `(s, r) = (!d, d)`，锁存器跟随输入；`en=0` 时
+    /// `s = r = 1`，交叉耦合环保持状态。主级用 `!clk`、从级用 `clk`，
+    /// 上升沿把主级锁存的值送入从级。
+    ///
+    /// 内部门先分配、后填输入，因此 `q` 反馈到 `d`（例如 `q <= !q`）能
+    /// 正确解析到本单元的最终输出，而不是占位值。
+    fn materialize_dff(&mut self, gi: usize, gate: &BitGate) -> Result<Signal, BuildError> {
+        if gate.args.len() != 2 {
+            return Err(BuildError::BadArity {
+                gate: gate.name.clone(),
+                op: gate.op.as_str(),
+                expected: 2,
+                actual: gate.args.len(),
+            });
+        }
+
+        // 先分配所有内部门，让交叉耦合与自反馈都能引用稳定的门编号。
+        let nclk = self.alloc_gate();
+        let s_m = self.alloc_gate();
+        let r_m = self.alloc_gate();
+        let q_m = self.alloc_gate();
+        let qb_m = self.alloc_gate();
+        let s_s = self.alloc_gate();
+        let r_s = self.alloc_gate();
+        let q_s = self.alloc_gate();
+        let qb_s = self.alloc_gate();
+        // 占位映射：自反馈在解析 d 之前先拿到从级状态。
+        self.gate_signal.insert(gi, q_s);
+
+        // 异步复位直接作用在两级锁存器的低有效 s/r 轨上：
+        // 复位值为 0 时强制 `s=1, r=0`；为 1 时强制 `s=0, r=1`。
+        // 这比只在输出端门控可靠：否则复位释放后会把锁存器里未清的旧值
+        // 直接放出来（上电时交叉耦合环可能随机落在 1）。
+        let reset_control = match gate.reset.as_ref() {
+            Some(r) => {
+                let raw = self.signal_of_bit(r.signal)?;
+                let active = if r.active_low { self.invert(raw) } else { raw };
+                let nactive = self.invert(active);
+                let value = self.signal_of_bit(r.value)?;
+                Some((active, nactive, value))
+            }
+            None => None,
+        };
+
+        let d = self.signal_of_bit(gate.args[0])?;
+        let clk = self.signal_of_bit(gate.args[1])?;
+
+        // 主级：clk 为低时透明；从级：clk 为高时透明。
+        // 先填低有效 s/r 轨，再按需叠加复位门控；复位门控是额外门，
+        // 不影响无复位设计的 9 门结构。
+        self.set_gate(nclk, clk, clk);
+        self.set_gate(s_m, d, nclk);
+        self.set_gate(r_m, s_m, nclk);
+        self.set_gate(s_s, q_m, clk);
+        self.set_gate(r_s, s_s, clk);
+        let (s_m_in, r_m_in) = self.reset_rails(s_m, r_m, reset_control);
+        let (s_s_in, r_s_in) = self.reset_rails(s_s, r_s, reset_control);
+
+        self.set_gate(q_m, s_m_in, qb_m);
+        self.set_gate(qb_m, r_m_in, q_m);
+        self.set_gate(q_s, s_s_in, qb_s);
+        self.set_gate(qb_s, r_s_in, q_s);
+
+        self.out.sequential = true;
+        Ok(q_s)
+    }
+
+    fn alloc_gate(&mut self) -> Signal {
+        let idx = self.out.gates.len();
+        self.out.gates.push(NandGate {
+            a: Signal::Const(false),
+            b: Signal::Const(false),
+        });
+        Signal::Gate(idx)
+    }
+
+    fn set_gate(&mut self, sig: Signal, a: Signal, b: Signal) {
+        if let Signal::Gate(idx) = sig {
+            self.out.gates[idx] = NandGate { a, b };
+        }
+    }
+
+    fn mux(&mut self, sel: Signal, a: Signal, b: Signal) -> Signal {
+        let ns = self.nand(sel, sel);
+        let t1 = self.nand(sel, a);
+        let t2 = self.nand(ns, b);
+        self.nand(t1, t2)
+    }
+
+    /// 把复位控制叠加到锁存器的低有效置位/复位轨上。
+    ///
+    /// 复位值为 0：`s = s OR active`，`r = r AND !active`。
+    /// 复位值为 1：`s = s AND !active`，`r = r OR active`。
+    fn reset_rails(
+        &mut self,
+        s: Signal,
+        r: Signal,
+        control: Option<(Signal, Signal, Signal)>,
+    ) -> (Signal, Signal) {
+        let (active, nactive, value) = match control {
+            Some(control) => control,
+            None => return (s, r),
+        };
+        match value {
+            Signal::Const(false) => {
+                let ns = self.invert(s);
+                let s = self.nand(ns, nactive); // s OR active
+                let t = self.nand(r, nactive);
+                let r = self.invert(t); // r AND !active
+                (s, r)
+            }
+            Signal::Const(true) => {
+                let t = self.nand(s, nactive);
+                let s = self.invert(t); // s AND !active
+                let nr = self.invert(r);
+                let r = self.nand(nr, nactive); // r OR active
+                (s, r)
+            }
+            _ => {
+                let nv = self.invert(value);
+                let s = self.mux(active, nv, s);
+                let r = self.mux(active, value, r);
+                (s, r)
             }
         }
     }
@@ -407,50 +555,136 @@ struct BuildConfig {
     pitch_x: u32,
     pitch_z: u32,
     long_first: bool,
-    /// `true`：每个门独占一列，按拓扑顺序从左到右排成一条流水线；
-    /// `false`：按逻辑层分列，同层门纵向堆叠。
+    /// `true`：按门序号从左到右排；`false`：按逻辑层分列，同层门纵向堆叠。
     linear: bool,
+    /// 线性布局每行放多少个门；0 表示不换行。时序网表用它把长板折成多行，
+    /// 既缩短反馈线，也避免超过 MCHPRS 的 512 格 plot 宽度。
+    per_row: u32,
 }
 
 /// 从位级网表生成完整电路。失败时自动换更宽的布线通道重试。
 pub fn build(design: &BitDesign) -> Result<Built, BuildError> {
     let net = lower_to_nand(design)?;
-    let configs = [
+    build_net(&net)
+}
+
+/// 直接从 NAND 网表生成完整电路。
+///
+/// 与 [`build`] 的区别是不再经过 DSL / 位级展开，便于单独测试 DFF 宏；
+/// 时序网表只尝试线性布局，因为按逻辑层分列需要无环拓扑序。
+pub fn build_net(net: &NandNetlist) -> Result<Built, BuildError> {
+    let combinational = [
         BuildConfig {
             pitch_x: 16,
             pitch_z: 11,
             long_first: false,
             linear: true,
+            per_row: 0,
         },
         BuildConfig {
             pitch_x: 16,
             pitch_z: 11,
             long_first: true,
             linear: true,
+            per_row: 0,
         },
         BuildConfig {
             pitch_x: 20,
             pitch_z: 13,
             long_first: false,
             linear: true,
+            per_row: 0,
         },
         BuildConfig {
             pitch_x: 20,
             pitch_z: 13,
             long_first: true,
             linear: true,
+            per_row: 0,
         },
         BuildConfig {
             pitch_x: 24,
             pitch_z: 15,
             long_first: true,
             linear: false,
+            per_row: 0,
         },
     ];
+    // 时序网表没有拓扑层，只能线性排布；折叠成多行以缩短反馈线。
+    let sequential = [
+        BuildConfig {
+            pitch_x: 16,
+            pitch_z: 11,
+            long_first: false,
+            linear: true,
+            per_row: 0,
+        },
+        BuildConfig {
+            pitch_x: 16,
+            pitch_z: 11,
+            long_first: true,
+            linear: true,
+            per_row: 0,
+        },
+        BuildConfig {
+            pitch_x: 16,
+            pitch_z: 11,
+            long_first: false,
+            linear: true,
+            per_row: 8,
+        },
+        BuildConfig {
+            pitch_x: 16,
+            pitch_z: 11,
+            long_first: true,
+            linear: true,
+            per_row: 8,
+        },
+        BuildConfig {
+            pitch_x: 16,
+            pitch_z: 11,
+            long_first: false,
+            linear: true,
+            per_row: 12,
+        },
+        BuildConfig {
+            pitch_x: 16,
+            pitch_z: 11,
+            long_first: false,
+            linear: true,
+            per_row: 10,
+        },
+        BuildConfig {
+            pitch_x: 20,
+            pitch_z: 13,
+            long_first: false,
+            linear: true,
+            per_row: 7,
+        },
+        BuildConfig {
+            pitch_x: 20,
+            pitch_z: 13,
+            long_first: true,
+            linear: true,
+            per_row: 7,
+        },
+        BuildConfig {
+            pitch_x: 24,
+            pitch_z: 15,
+            long_first: true,
+            linear: true,
+            per_row: 6,
+        },
+    ];
+    let configs: &[BuildConfig] = if net.sequential {
+        &sequential
+    } else {
+        &combinational
+    };
 
     let mut last = None;
     for config in configs {
-        match build_with_config(&net, config) {
+        match build_with_config(net, *config) {
             Ok(built) => return Ok(built),
             Err(err) => last = Some(err),
         }
@@ -468,9 +702,16 @@ fn build_with_config(net: &NandNetlist, cfg: BuildConfig) -> Result<Built, Build
 
     let layers = layers_of(net);
     let (cols, rows, max_col, max_rows) = if cfg.linear {
-        let cols: Vec<u32> = (0..net.gates.len() as u32).collect();
+        let per_row = if cfg.per_row == 0 {
+            net.gates.len().max(1) as u32
+        } else {
+            cfg.per_row
+        };
+        let cols: Vec<u32> = (0..net.gates.len() as u32).map(|i| i % per_row).collect();
+        let rows: Vec<u32> = (0..net.gates.len() as u32).map(|i| i / per_row).collect();
         let max_col = cols.iter().copied().max().unwrap_or(0);
-        (cols, vec![0u32; net.gates.len()], max_col, 0)
+        let max_rows = rows.iter().copied().max().unwrap_or(0);
+        (cols, rows, max_col, max_rows)
     } else {
         let mut row_counts: HashMap<u32, u32> = HashMap::new();
         let mut rows = Vec::with_capacity(net.gates.len());
@@ -493,6 +734,11 @@ fn build_with_config(net: &NandNetlist, cfg: BuildConfig) -> Result<Built, Build
     let mut depth = TOP + max_rows * cfg.pitch_z + CELL_DEPTH + BOTTOM;
     depth = depth.max(input_bottom).max(output_bottom);
     if width > 4096 || depth > 4096 {
+        return Err(BuildError::TooLarge);
+    }
+    // 时序板没有拓扑层，线性布局一宽就很容易被 MCHPRS 的 plot 裁掉，
+    // 反馈线也会拉得过长。超过 400 格直接交给 `per_row` 折叠配置。
+    if net.sequential && width > 400 {
         return Err(BuildError::TooLarge);
     }
 
@@ -558,6 +804,9 @@ fn build_with_config(net: &NandNetlist, cfg: BuildConfig) -> Result<Built, Build
             PhysicalBlock::Lever { powered: false },
         );
         grid.set(BlockPos::new(source.0, 1, source.1), dust());
+        // 拉杆会和四邻的红石线直接相连。源格属于本输入网络，其他三面必须
+        // 禁止别的网络落脚，否则一条沿板边的线会把相邻拉杆短接。
+        block_around(&mut blocked, lever.0, lever.1, width, depth);
         inputs.push(BuiltInput {
             name: bit.name.clone(),
             bit: bit.bit,
@@ -577,11 +826,14 @@ fn build_with_config(net: &NandNetlist, cfg: BuildConfig) -> Result<Built, Build
             PhysicalBlock::RedstoneLamp { lit: false },
         );
         grid.set(BlockPos::new(goal_x, 1, z), dust());
+        // 灯会被四邻红石线点亮；除本输出网络的终点列外，禁止别的网络靠近。
+        block_around(&mut blocked, lamp_x, z, width, depth);
         if out.signal == Signal::Const(true) {
             grid.set(
                 BlockPos::new(goal_x - 1, 1, z),
                 PhysicalBlock::RedstoneBlock,
             );
+            block_around(&mut blocked, goal_x - 1, z, width, depth);
         }
         outputs.push(BuiltOutput {
             name: out.name.clone(),
@@ -680,8 +932,16 @@ fn build_with_config(net: &NandNetlist, cfg: BuildConfig) -> Result<Built, Build
     let source_x: Vec<u32> = routes.iter().map(|r| r.source.0).collect();
     let sink_count: Vec<usize> = routes.iter().map(|r| r.goals.len()).collect();
     let mut last = None;
+    let debug_build = std::env::var_os("RF_DEBUG_BUILD").is_some();
+    if debug_build {
+        eprintln!(
+            "config linear={} per_row={} pitch={}x{} -> {}x{}",
+            cfg.linear, cfg.per_row, cfg.pitch_x, cfg.pitch_z, width, depth
+        );
+    }
+    let attempts = ROUTE_ATTEMPTS;
 
-    for attempt in 0..ROUTE_ATTEMPTS {
+    for attempt in 0..attempts {
         let mut trial = base.clone();
         let order = route_order(
             routes.len(),
@@ -735,11 +995,20 @@ fn build_with_config(net: &NandNetlist, cfg: BuildConfig) -> Result<Built, Build
                         net: format!("{:?}", route.sig),
                     });
                     failure = last.clone();
+                    if debug_build {
+                        eprintln!(
+                            "  attempt {attempt} failed at net {:?} src {:?} goals {:?} (goal {:?})",
+                            route.sig, route.source, route.goals, goal
+                        );
+                    }
                     break;
                 }
             }
         }
         if failure.is_none() {
+            if debug_build {
+                eprintln!("  attempt {attempt} routed {} nets", routes.len());
+            }
             let mut grid = trial;
             grid.support_floor();
             grid.refresh_dust_shapes();
@@ -828,6 +1097,27 @@ fn layer_of_signal(sig: Signal, layers: &[u32]) -> u32 {
 }
 
 /// 找到某个信号驱动的已放置 NAND 单元的输出端口。
+/// 禁止布线踩到夹具（拉杆/灯/红石块）的四邻。
+///
+/// 这些方块不像红石线那样参与 `is_free` 的「相邻红石线」检查，但它们在
+/// 原版里同样会和四邻红石线直接相连：拉杆会驱动相邻线，灯会被相邻线点亮，
+/// 红石块会驱动相邻线。夹具自身的接入格（输入源、输出终点）在网络的
+/// `own` 集合里，仍可被本网络使用。
+fn block_around(blocked: &mut HashSet<(u32, u32)>, x: u32, z: u32, width: u32, depth: u32) {
+    if x > 0 {
+        blocked.insert((x - 1, z));
+    }
+    if x + 1 < width {
+        blocked.insert((x + 1, z));
+    }
+    if z > 0 {
+        blocked.insert((x, z - 1));
+    }
+    if z + 1 < depth {
+        blocked.insert((x, z + 1));
+    }
+}
+
 fn source_of(gates: &[PlacedGate], inputs: &[BuiltInput], sig: Signal) -> (u32, u32) {
     match sig {
         Signal::Input(i) => inputs.get(i).map(|input| input.source).unwrap_or((2, 2)),
@@ -911,14 +1201,43 @@ mod tests {
     }
 
     #[test]
-    fn sequential_design_is_rejected() {
+    fn dff_lowers_to_feedback_network() {
         let design = design_of(
             "module m(input clk, input d, output q) { reg r; always @(posedge clk) { r <= d; } assign q = r; }",
         );
-        match lower_to_nand(&design) {
-            Err(BuildError::SequentialUnsupported { .. }) => {}
-            other => panic!("expected sequential rejection, got {other:?}"),
-        }
+        let net = lower_to_nand(&design).expect("lower");
+        assert!(net.sequential);
+        // 主从两级，每级 4 个 NAND，再加时钟反相。
+        assert_eq!(net.gates.len(), 9);
+        let has_feedback = net.gates.iter().enumerate().any(|(i, g)| {
+            matches!(g.a, Signal::Gate(j) if j > i) || matches!(g.b, Signal::Gate(j) if j > i)
+        });
+        assert!(
+            has_feedback,
+            "latch must reference a later gate: {:?}",
+            net.gates
+        );
+
+        let built = build_net(&net).expect("build");
+        assert_eq!(built.inputs.len(), 2);
+        assert_eq!(built.outputs.len(), 1);
+        assert_eq!(built.grid.verify(), Vec::new());
+    }
+
+    #[test]
+    fn dff_reset_adds_gating_but_stays_buildable() {
+        let design = design_of(
+            "module m(input clk, input d, input rst_n, output q) {
+                reg r;
+                always @(posedge clk or negedge rst_n) { if (!rst_n) r <= 1'b0; else r <= d; }
+                assign q = r;
+            }",
+        );
+        let net = lower_to_nand(&design).expect("lower");
+        assert!(net.sequential);
+        assert!(net.gates.len() > 9, "reset gating should add gates");
+        let built = build_net(&net).expect("build");
+        assert_eq!(built.grid.verify(), Vec::new());
     }
 
     #[test]

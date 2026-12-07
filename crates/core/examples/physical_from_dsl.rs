@@ -65,8 +65,52 @@ fn main() {
         fail(format!("{} 个位级展开错误", bag.error_count()));
     }
 
-    let nand = lower_to_nand(&design).unwrap_or_else(|e| fail(format!("NAND 降级失败: {e}")));
-    let built = build(&design).unwrap_or_else(|e| fail(format!("物理构建失败: {e}")));
+    let mut nand = lower_to_nand(&design).unwrap_or_else(|e| fail(format!("NAND 降级失败: {e}")));
+    // 诊断开关：把指定门引出灯，便于在 harness 里逐级观察时序网络。
+    // `RF_TAP_GATES=0,1,2`（逗号分隔）；`RF_TAP_ALL=1` 引出全部门。
+    let tap_all = env::var_os("RF_TAP_ALL").is_some();
+    let mut tapped_outputs = 0usize;
+    let tap_gates: Vec<usize> = match env::var("RF_TAP_GATES") {
+        Ok(raw) => raw
+            .split(',')
+            .filter_map(|s| s.trim().parse::<usize>().ok())
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    if tap_all || !tap_gates.is_empty() {
+        let indices: Vec<usize> = if tap_all {
+            (0..nand.gates.len()).collect()
+        } else {
+            tap_gates
+        };
+        let taps: Vec<_> = indices
+            .into_iter()
+            .map(|i| redforge_core::physical::build::OutputBit {
+                name: format!("g{i}"),
+                bit: 0,
+                signal: redforge_core::physical::build::Signal::Gate(i),
+            })
+            .collect();
+        tapped_outputs = taps.len();
+        nand.outputs.extend(taps);
+    }
+    if env::var_os("RF_TAP_INPUTS").is_some() {
+        let taps: Vec<_> = (0..nand.inputs.len())
+            .map(|i| redforge_core::physical::build::OutputBit {
+                name: format!("tap_{}", nand.inputs[i].name),
+                bit: nand.inputs[i].bit,
+                signal: redforge_core::physical::build::Signal::Input(i),
+            })
+            .collect();
+        tapped_outputs += taps.len();
+        nand.outputs.extend(taps);
+    }
+    let built = if tapped_outputs > 0 {
+        redforge_core::physical::build::build_net(&nand)
+    } else {
+        build(&design)
+    }
+    .unwrap_or_else(|e| fail(format!("物理构建失败: {e}")));
 
     let size = built.grid.size();
     let blocks = built.grid.blocks().count();
@@ -157,8 +201,11 @@ fn build_spec(
     }
 
     // 输入位不超过 12 位时展开完整真值表；更大的设计只导出端口坐标。
+    // 时序设计含反馈环，不能用组合求值展开，先留空由专用序列测试填充。
     let total = 1u64 << nand.inputs.len().min(20);
-    let cases: Vec<Value> = if nand.inputs.len() <= 12 {
+    let cases: Vec<Value> = if nand.sequential {
+        Vec::new()
+    } else if nand.inputs.len() <= 12 {
         (0..total)
             .map(|value| {
                 let bits: Vec<bool> = (0..nand.inputs.len())

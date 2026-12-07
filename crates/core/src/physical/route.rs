@@ -139,8 +139,16 @@ pub fn route_path_with(
     let mut heap = BinaryHeap::new();
     dist[start_idx] = 0;
     heap.push(Reverse((manhattan(start, goal), 0u32, start_idx)));
+    // 失败时 A* 会把整个状态空间翻一遍；大板上再乘上多轮重试会变成分钟级。
+    // 给单条路由一个与状态数成比例的预算，超过就当作不可达，让外层换布局配置。
+    let max_expansions = state_count.saturating_mul(4).max(200_000);
+    let mut expansions = 0usize;
 
     while let Some(Reverse((_f, g, cur))) = heap.pop() {
+        expansions += 1;
+        if expansions > max_expansions {
+            return None;
+        }
         if g > dist[cur] {
             continue;
         }
@@ -151,6 +159,10 @@ pub fn route_path_with(
         for (nx, nz) in neighbors(x, z, width, depth) {
             let mut relax = |next_level: u8, extra: u32| {
                 if next_level > MAX_LEVEL {
+                    return;
+                }
+                if next_level != level && !level_step_ok(grid, (x, z, level), (nx, nz, next_level))
+                {
                     return;
                 }
                 if !is_free(grid, opts, nx, nz, next_level) {
@@ -518,6 +530,30 @@ fn manhattan(a: (u32, u32), b: (u32, u32)) -> u32 {
     a.0.abs_diff(b.0) + a.1.abs_diff(b.1)
 }
 
+/// 换层（相邻层）时的阶梯连通性检查。
+///
+/// 原版里上下相邻的红石线通过「低处线 + 高处线的支撑石」斜向连接，并且要求
+/// **低处线的正上方是空气**。如果低处线头顶压着实心方块，斜向连接不成立。
+///
+/// 路由器原先只检查了高处线的支撑石，没检查低处线头顶。多目标树在共享干线上
+/// 分叉时，可能先为一条支路放支撑石、再从同一格下降到另一条支路，形成看起来
+/// 连通、实际断路的「V」形（M4 的 `register1` 就是这样丢掉复位信号的）。
+fn level_step_ok(grid: &PhysicalGrid, from: (u32, u32, u8), to: (u32, u32, u8)) -> bool {
+    let lower = if to.2 == from.2 + 1 {
+        from
+    } else if from.2 == to.2 + 1 {
+        to
+    } else {
+        return false;
+    };
+    // 低处线的红石线在 `level + 1`，正上方是 `level + 2`。
+    let above = BlockPos::new(lower.0, lower.2 as u32 + 2, lower.1);
+    !matches!(
+        grid.get(above),
+        Some(PhysicalBlock::Stone) | Some(PhysicalBlock::RedstoneLamp { .. })
+    )
+}
+
 /// 某层某格能否放红石线（含支撑与串扰检查）。
 fn is_free(grid: &PhysicalGrid, opts: &RouteOptions<'_>, x: u32, z: u32, level: u8) -> bool {
     if !is_cell_available(grid, opts, x, z, level) {
@@ -525,23 +561,28 @@ fn is_free(grid: &PhysicalGrid, opts: &RouteOptions<'_>, x: u32, z: u32, level: 
     }
     let (width, depth) = (opts.width, opts.depth);
     let dust_y = level as u32 + 1;
-    // 同层红石线直接相邻即短路；自己网络的格不算。
+    // 同层红石线直接相邻即短路；自己网络**这一层**的格不算。
+    //
+    // 注意这里必须用带高度的 `owned` 而不是二维的 `own`：`own` 里可能只有
+    // 同一 `(x, z)` 列上另一层属于本网络的格（例如汇点端口在 level 0），
+    // 而相邻列在更高层可能压着别的网络。按二维 `own` 跳过会把这种高架线
+    // 当成自家线，造成上下层串扰。
     for (nx, nz) in neighbors(x, z, width, depth) {
-        if opts.own.contains(&(nx, nz)) {
-            continue;
-        }
         let adjacent = BlockPos::new(nx, dust_y, nz);
-        if matches!(grid.get(adjacent), Some(PhysicalBlock::Dust { .. })) {
+        if matches!(grid.get(adjacent), Some(PhysicalBlock::Dust { .. }))
+            && !opts.owned.contains(&(nx, nz, level))
+        {
             return false;
         }
         // 相邻格有一层高的红石线（桥面）时，本格红石线会通过它下方的支撑
-        // 石头形成「向上」连接，等于把两条网络短路。新桥对下方红石线的检查
-        // 在 `is_cell_available` 里做，这里补上反方向。
+        // 石头形成「向上」连接，等于把两条网络短路。只有该桥面确实属于
+        // 本网络的 `level + 1` 层时才允许。
         if dust_y < 3
             && matches!(
                 grid.get(BlockPos::new(nx, dust_y + 1, nz)),
                 Some(PhysicalBlock::Dust { .. })
             )
+            && !opts.owned.contains(&(nx, nz, level + 1))
         {
             return false;
         }
@@ -600,12 +641,12 @@ fn is_cell_available(
             return false;
         }
         // 支撑石头不能与**其他网络**同层红石线相邻，否则会形成 `up` 连接。
+        // 同样按层判断归属：`support_y = level` 处的红石线属于 `level - 1` 层。
         for (nx, nz) in neighbors(x, z, width, depth) {
-            if opts.own.contains(&(nx, nz)) {
-                continue;
-            }
             let adjacent = BlockPos::new(nx, support_y, nz);
-            if matches!(grid.get(adjacent), Some(PhysicalBlock::Dust { .. })) {
+            if matches!(grid.get(adjacent), Some(PhysicalBlock::Dust { .. }))
+                && !opts.owned.contains(&(nx, nz, level - 1))
+            {
                 return false;
             }
         }
@@ -738,6 +779,22 @@ mod tests {
             }
             other => panic!("expected dust at the crossing, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn level_change_needs_clear_headroom_over_the_lower_wire() {
+        let mut grid = PhysicalGrid::new();
+        grid.fill_floor(0, 12, 12);
+        // 低处线 (5, 4) 头顶 (5, 2, 4) 有石头：模拟另一条支路的支撑石。
+        grid.set(BlockPos::new(5, 2, 4), PhysicalBlock::Stone);
+        assert!(!level_step_ok(&grid, (5, 4, 0), (6, 4, 1)));
+        assert!(!level_step_ok(&grid, (6, 4, 1), (5, 4, 0)));
+
+        // 头顶是空气时，同一对阶梯合法。
+        let mut empty = PhysicalGrid::new();
+        empty.fill_floor(0, 12, 12);
+        assert!(level_step_ok(&empty, (5, 4, 0), (6, 4, 1)));
+        assert!(level_step_ok(&empty, (6, 4, 1), (5, 4, 0)));
     }
 
     #[test]
