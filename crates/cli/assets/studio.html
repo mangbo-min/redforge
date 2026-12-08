@@ -71,6 +71,7 @@
         <button data-tab="diag" class="active">诊断</button>
         <button data-tab="stats">统计</button>
         <button data-tab="io">I/O</button>
+        <button data-tab="learn">学习</button>
         <button data-tab="preview">布局</button>
       </nav>
 
@@ -118,6 +119,52 @@
           <div id="port-map" class="port-map">
             <p class="muted">物理构建后显示拉杆/灯坐标。</p>
           </div>
+        </section>
+      </div>
+
+      <div id="tab-learn" class="tab-panel learn-panel">
+        <section class="io-section">
+          <h3>真值表生成器 <span class="muted">2 输入</span></h3>
+          <p class="learn-hint">勾选输出为 1 的行，自动生成代码；不需要先学语法。</p>
+          <div id="wizard-table" class="wizard-table"></div>
+          <pre id="wizard-code" class="wizard-code"></pre>
+          <div class="io-actions">
+            <button id="btn-wizard-insert" class="small">载入编辑器</button>
+          </div>
+        </section>
+
+        <section class="io-section">
+          <h3>运算符速查</h3>
+          <table class="cheat">
+            <thead><tr><th>作用</th><th>符号</th><th>白话写法</th></tr></thead>
+            <tbody>
+              <tr><td>与</td><td><code>&amp;</code></td><td><code>and</code></td></tr>
+              <tr><td>或</td><td><code>|</code></td><td><code>or</code></td></tr>
+              <tr><td>异或</td><td><code>^</code></td><td><code>xor</code></td></tr>
+              <tr><td>取反</td><td><code>~</code></td><td><code>not</code></td></tr>
+              <tr><td>相等</td><td><code>==</code></td><td>—</td></tr>
+              <tr><td>二选一</td><td><code>c ? x : y</code></td><td>—</td></tr>
+            </tbody>
+          </table>
+        </section>
+
+        <section class="io-section">
+          <h3>最小模板</h3>
+          <pre id="learn-template" class="wizard-code"></pre>
+          <div class="io-actions">
+            <button id="btn-template-insert" class="small">载入编辑器</button>
+          </div>
+        </section>
+
+        <section class="io-section">
+          <h3>常见错误</h3>
+          <ul class="learn-list">
+            <li>每条语句以 <code>;</code> 结尾。</li>
+            <li>输出要么用 <code>assign</code>，要么在 <code>always</code> 里赋给 <code>reg</code>。</li>
+            <li>时序赋值用 <code>&lt;=</code>，组合赋值用 <code>=</code>。</li>
+            <li>位宽写 <code>[3:0]</code>，高位在左、低位在右。</li>
+            <li><code>case</code> 最后加 <code>default</code>，避免漏掉状态。</li>
+          </ul>
         </section>
       </div>
 

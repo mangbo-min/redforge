@@ -218,6 +218,8 @@ cargo run -p redforge-cli -- gui
   `redforge-out/`。
 - **I/O 面板**：给输入端口填激励，组合电路一键求值并显示输出值与二进制位；
   七段输出（`seg[6:0]`）额外画出数码管预览。
+- **学习面板**：内置真值表生成器、运算符速查、最小模板和常见错误；勾选真值表即可
+  生成可编译代码，不需要先学语法。
 - **物理端口**：物理构建后列出每个输入拉杆 / 输出红石灯的坐标，方便在游戏里接线。
 - 页面资源全部内嵌，不依赖 CDN 或 npm；后端直接调用 `redforge-core`。
 - Ctrl+S 把当前源码保存到 `examples/`。
@@ -249,6 +251,10 @@ cargo run -p redforge-cli -- gui
 
 ## DSL 当前支持范围
 
+不想先学语法？打开 Studio 的「学习」标签页，用真值表生成器勾选输出，就能直接得到
+可编译的代码。运算符也支持白话写法：`and` / `or` / `xor` / `not`，与 `&` / `|` /
+`^` / `~` 完全等价。零基础教程见 [DSL 入门指南](docs/dsl-beginner-guide.md)。
+
 | 能力 | 状态 |
 | --- | --- |
 | `module` / `input` / `output`（含位宽） | ✅ |
@@ -256,6 +262,7 @@ cargo run -p redforge-cli -- gui
 | `assign` 连续赋值 | ✅ |
 | `always @(*)`、`if/else`、`case` | ✅ |
 | `always @(posedge clk [or negedge rst_n])` → DFF | ✅ |
+| 白话运算符 `and` / `or` / `xor` / `not` | ✅（M5-b） |
 | 位选 `a[3]`、`a[7:0]`、拼接 `{a,b}` | ✅ |
 | 位宽推断、常量折叠、截断告警 | ✅ |
 | `@redstone(...)` 属性解析 | ✅（尚未参与布局） |
@@ -318,6 +325,8 @@ node vanilla\features.js
 - [x] M5-a 图形工作台：本地编辑器、诊断跳转、统计、真实布局预览、一条命令导出
 - [x] M5-b（P0/P1）端口面板与七段显示：组合输入激励、输出求值、`seg[6:0]`
       数码管预览、物理端口坐标
+- [x] M5-b（易学性）白话运算符 `and/or/xor/not`、Studio 学习面板与真值表生成器、
+      零基础入门指南
 - [ ] M5-b 工作台增强：多文件工程、逐拍波形/时钟激励面板、失败定位与重跑
 - [ ] 实体七段套件：自定义灯位与扇出布线，harness 验收后单独发 `.schem`
 - [ ] M6 MCP Server + AI 集成：把编译、映射、布局、验证、导出、harness
@@ -333,6 +342,7 @@ node vanilla\features.js
 - [v0.2.0-m4 发布说明](docs/announcement-v0.2.0-m4.md)
 - [M5-a 图形工作台技术报告](docs/technical-report-m5a.md)
 - [v0.2.0-m5a 发布说明](docs/announcement-v0.2.0-m5a.md)
+- [DSL 入门指南](docs/dsl-beginner-guide.md)
 - [ADR-0007 本地 Web 工作台](docs/adr/0007-local-web-studio.md)
 - [架构决策记录](docs/adr/)
 - 完整方案书见桌面 `红石专用代码编辑器开发方案书_v1.0.docx`

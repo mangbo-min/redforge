@@ -20,6 +20,10 @@ pub enum Kw {
     Posedge,
     Negedge,
     Signed,
+    And,
+    Or,
+    Xor,
+    Not,
 }
 
 impl Kw {
@@ -41,6 +45,10 @@ impl Kw {
             Kw::Posedge => "posedge",
             Kw::Negedge => "negedge",
             Kw::Signed => "signed",
+            Kw::And => "and",
+            Kw::Or => "or",
+            Kw::Xor => "xor",
+            Kw::Not => "not",
         }
     }
 
@@ -62,6 +70,10 @@ impl Kw {
             "posedge" => Kw::Posedge,
             "negedge" => Kw::Negedge,
             "signed" => Kw::Signed,
+            "and" => Kw::And,
+            "or" => Kw::Or,
+            "xor" => Kw::Xor,
+            "not" => Kw::Not,
             _ => return None,
         })
     }
@@ -473,5 +485,19 @@ mod tests {
         assert_eq!(k[0], TokKind::Punct("@"));
         assert_eq!(k[1], TokKind::Ident("redstone".into()));
         assert_eq!(k[5], TokKind::Str("compact".into()));
+    }
+
+    #[test]
+    fn lexes_word_operators() {
+        let k = kinds("a and b or c xor d not e");
+        assert_eq!(k[0], TokKind::Ident("a".into()));
+        assert_eq!(k[1], TokKind::Kw(Kw::And));
+        assert_eq!(k[2], TokKind::Ident("b".into()));
+        assert_eq!(k[3], TokKind::Kw(Kw::Or));
+        assert_eq!(k[4], TokKind::Ident("c".into()));
+        assert_eq!(k[5], TokKind::Kw(Kw::Xor));
+        assert_eq!(k[6], TokKind::Ident("d".into()));
+        assert_eq!(k[7], TokKind::Kw(Kw::Not));
+        assert_eq!(k[8], TokKind::Ident("e".into()));
     }
 }

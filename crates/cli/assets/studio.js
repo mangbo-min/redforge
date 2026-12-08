@@ -36,6 +36,11 @@ const els = {
   segCanvas: $('seg-canvas'),
   segNote: $('seg-note'),
   portMap: $('port-map'),
+  wizardTable: $('wizard-table'),
+  wizardCode: $('wizard-code'),
+  wizardInsert: $('btn-wizard-insert'),
+  learnTemplate: $('learn-template'),
+  templateInsert: $('btn-template-insert'),
   toast: $('toast'),
 }
 
@@ -54,6 +59,7 @@ const KEYWORDS = new Set([
   'endcase', 'for', 'while', 'repeat', 'initial', 'parameter', 'localparam',
   'function', 'endfunction', 'task', 'endtask', 'generate', 'endgenerate',
   'integer', 'logic', 'signed', 'unsigned', 'true', 'false',
+  'and', 'or', 'xor', 'not',
 ])
 
 const COLORS = {
@@ -79,6 +85,7 @@ const state = {
   evalBusy: false,
   lastEval: null,
   lastPorts: null,
+  wizardBits: [0, 0, 0, 0],
 }
 
 function escapeHtml(value) {
@@ -612,6 +619,89 @@ function renderPortMap(ports) {
   els.portMap.innerHTML = html
 }
 
+const LEARN_TEMPLATE = `module my_logic (
+  input  a,
+  input  b,
+  output y
+) {
+  // and / or / xor / not 是白话写法，和 & | ^ ~ 等价
+  assign y = a and not b;
+}
+`
+
+function truthTableExpr(bits) {
+  const terms = []
+  for (let row = 0; row < 4; row++) {
+    if (!bits[row]) continue
+    const a = (row >> 1) & 1
+    const b = row & 1
+    const an = a ? 'a' : 'not a'
+    const bn = b ? 'b' : 'not b'
+    terms.push(`(${an} and ${bn})`)
+  }
+  if (!terms.length) return "1'b0"
+  if (terms.length === 4) return "1'b1"
+  return terms.join(' or ')
+}
+
+function truthTableCode(bits) {
+  return `module truth_table (
+  input  a,
+  input  b,
+  output y
+) {
+  // 真值表：00=${bits[0]} 01=${bits[1]} 10=${bits[2]} 11=${bits[3]}
+  assign y = ${truthTableExpr(bits)};
+}
+`
+}
+
+function renderWizard() {
+  if (!els.wizardTable) return
+  els.wizardTable.innerHTML = ''
+  for (let row = 0; row < 4; row++) {
+    const a = (row >> 1) & 1
+    const b = row & 1
+    const div = document.createElement('div')
+    div.className = 'wizard-row'
+    const bits = document.createElement('span')
+    bits.className = 'bits'
+    bits.textContent = `a=${a} b=${b}`
+    const label = document.createElement('span')
+    label.className = 'val'
+    label.textContent = '输出 y'
+    const toggle = document.createElement('button')
+    toggle.className = `wizard-toggle${state.wizardBits[row] ? ' on' : ''}`
+    toggle.textContent = state.wizardBits[row] ? '1' : '0'
+    toggle.addEventListener('click', () => {
+      state.wizardBits[row] = state.wizardBits[row] ? 0 : 1
+      renderWizard()
+    })
+    div.append(bits, label, toggle)
+    els.wizardTable.appendChild(div)
+  }
+  els.wizardCode.textContent = truthTableCode(state.wizardBits)
+}
+
+function insertLearnSource(source, label) {
+  setSource(source, label)
+  markDirty()
+  els.code.focus()
+  toast('已载入编辑器，按 Ctrl+Enter 编译')
+}
+
+function initLearn() {
+  if (!els.wizardTable) return
+  els.learnTemplate.textContent = LEARN_TEMPLATE
+  els.wizardInsert.addEventListener('click', () => {
+    insertLearnSource(truthTableCode(state.wizardBits), 'truth_table.rf')
+  })
+  els.templateInsert.addEventListener('click', () => {
+    insertLearnSource(LEARN_TEMPLATE, 'my_logic.rf')
+  })
+  renderWizard()
+}
+
 function setupPreview(result) {
   state.layers = Array.isArray(result.layers) ? result.layers : []
   state.size = (result.physical && result.physical.size) || [0, 0, 0]
@@ -792,6 +882,7 @@ function bind() {
 
 async function init() {
   bind()
+  initLearn()
   setSource(STARTER, '未命名.rf')
   try {
     await refreshExamples()

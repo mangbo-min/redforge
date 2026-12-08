@@ -38,10 +38,6 @@ impl<'a> Parser<'a> {
         matches!(self.cur().kind, TokKind::Kw(x) if x == k)
     }
 
-    fn at_ident(&self, s: &str) -> bool {
-        matches!(&self.cur().kind, TokKind::Ident(x) if x == s)
-    }
-
     fn at_punct(&self, p: &str) -> bool {
         matches!(&self.cur().kind, TokKind::Punct(x) if *x == p)
     }
@@ -328,7 +324,7 @@ impl<'a> Parser<'a> {
                     None => break,
                 };
                 edges.push((edge, name));
-                if self.at_ident("or") {
+                if self.at_kw(Kw::Or) {
                     self.bump();
                 } else {
                     break;
@@ -583,14 +579,17 @@ impl<'a> Parser<'a> {
     fn bin_op_at(&self) -> Option<(BinOp, u8)> {
         let p = match &self.cur().kind {
             TokKind::Punct(p) => *p,
+            TokKind::Kw(Kw::And) => "and",
+            TokKind::Kw(Kw::Or) => "or",
+            TokKind::Kw(Kw::Xor) => "xor",
             _ => return None,
         };
         Some(match p {
             "||" => (BinOp::LogOr, 1),
             "&&" => (BinOp::LogAnd, 2),
-            "|" => (BinOp::BitOr, 3),
-            "^" => (BinOp::BitXor, 4),
-            "&" => (BinOp::BitAnd, 5),
+            "|" | "or" => (BinOp::BitOr, 3),
+            "^" | "xor" => (BinOp::BitXor, 4),
+            "&" | "and" => (BinOp::BitAnd, 5),
             "==" => (BinOp::Eq, 6),
             "!=" => (BinOp::Ne, 6),
             "<" => (BinOp::Lt, 7),
@@ -615,6 +614,7 @@ impl<'a> Parser<'a> {
             TokKind::Punct("~") => Some(UnOp::BitNot),
             TokKind::Punct("-") => Some(UnOp::Neg),
             TokKind::Punct("+") => Some(UnOp::Plus),
+            TokKind::Kw(Kw::Not) => Some(UnOp::BitNot),
             _ => None,
         };
         if let Some(op) = op {

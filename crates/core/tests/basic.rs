@@ -98,6 +98,25 @@ fn constant_assignment_needs_no_gates() {
 }
 
 #[test]
+fn word_operators_compile_like_symbols() {
+    let src = "module m(input a, input b, output y) { assign y = a and not b or a xor b; }";
+    let (_, net, bag) = compile_source(src, None);
+    assert!(!bag.has_errors(), "{:?}", bag.items);
+    assert_eq!(bag.warning_count(), 0, "{:?}", bag.items);
+    assert!(net.gate_count() > 0);
+}
+
+#[test]
+fn sensitivity_list_accepts_or_keyword() {
+    let src = "module m(input clk, input rst, output q) { reg r; \
+               always @(posedge clk or negedge rst) { if (!rst) r <= 1'b0; else r <= 1'b1; } \
+               assign q = r; }";
+    let (_, net, bag) = compile_source(src, None);
+    assert!(!bag.has_errors(), "{:?}", bag.items);
+    assert_eq!(net.dff_count(), 1);
+}
+
+#[test]
 fn out_of_range_index_warns() {
     let src = "module m(input [3:0] a, output y) { assign y = a[9]; }";
     let (_, _, bag) = compile_source(src, None);
