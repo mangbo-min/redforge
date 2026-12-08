@@ -247,7 +247,8 @@ cargo run -p redforge-core --example physical_from_dsl -- `
 - `seven_seg_kit.rf` 把 `seg_in[6:0]` 直接接到 `seg[6:0]`，用来验收灯位与馈线；
 - 构建器自动把 7 盏灯按 a–g 摆成数码管，每段从西侧单独进线；
 - 馈线北/南放石头隔离，避免红石线变成 T 形后点不亮正东的灯；
-- MCHPRS harness 的 18 个用例（全灭、全亮、单段、0–9 图案）全部通过。
+- harness 的 18 个用例（全灭、全亮、单段、0–9 图案）在 MCHPRS 与官方 1.20.4 上
+  全部通过。
 
 完整的 0–9 译码器 `seven_seg.rf` 仍然可以物理构建，但 155 个位级门在现有 A* 布线器
 下会生成较大的板子；大设计默认保留灯列，实体七段布局只对小设计自动启用。
@@ -350,7 +351,7 @@ node vanilla\features.js
 - [x] M5-b（易学性）白话运算符 `and/or/xor/not`、Studio 学习面板与真值表生成器、
       零基础入门指南
 - [x] 实体七段套件：自定义 a–g 灯位、独立直通馈线与石隔离，MCHPRS harness
-      18/18 通过（`examples/seven_seg_kit.rf`）
+      在 MCHPRS 与官方 1.20.4 上 18/18 通过（`examples/seven_seg_kit.rf`）
 - [ ] M5-b 工作台增强：多文件工程、逐拍波形/时钟激励面板、失败定位与重跑
 - [ ] 大译码器物理论证：把 155 门级七段译码器压进可接受的板面，或做分块拼接
 - [ ] M6 MCP Server + AI 集成：把编译、映射、布局、验证、导出、harness
