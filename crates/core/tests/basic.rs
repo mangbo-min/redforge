@@ -130,6 +130,15 @@ fn beginner_examples_compile_cleanly() {
 }
 
 #[test]
+fn seven_seg_kit_compiles_cleanly() {
+    let src = include_str!("../../../examples/seven_seg_kit.rf");
+    let (_, net, bag) = compile_source(src, None);
+    assert!(!bag.has_errors(), "errors: {:?}", bag.items);
+    assert_eq!(bag.warning_count(), 0, "warnings: {:?}", bag.items);
+    assert_eq!(net.gate_count(), 0, "kit is pure wiring");
+}
+
+#[test]
 fn out_of_range_index_warns() {
     let src = "module m(input [3:0] a, output y) { assign y = a[9]; }";
     let (_, _, bag) = compile_source(src, None);

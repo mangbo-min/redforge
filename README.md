@@ -49,6 +49,7 @@ redforge/
 │   ├── parity3.rf      3 位奇偶校验（自动生成红石）
 │   ├── full_adder.rf   1 位全加器（自动生成红石）
 │   ├── seven_seg.rf    七段数码管译码（组合 always + case）
+│   ├── seven_seg_kit.rf 实体七段套件（7 段输入直连 7 盏灯）
 │   ├── majority3.rf    三输入多数表决（白话运算符 and/or）
 │   ├── mux1.rf         二选一（三目运算符 ? :）
 │   ├── register1.rf    1 位寄存器（时序 + 异步复位）
@@ -223,14 +224,33 @@ cargo run -p redforge-cli -- gui
 - **学习面板**：内置真值表生成器、运算符速查、最小模板和常见错误；勾选真值表即可
   生成可编译代码，不需要先学语法。
 - **物理端口**：物理构建后列出每个输入拉杆 / 输出红石灯的坐标，方便在游戏里接线。
+- **实体七段套件**：`seg[6:0]` 的小设计（包括 `seven_seg_kit.rf`）会自动把 7 盏灯
+  排成 a–g 数码管，并给每段留出独立的直通馈线；大译码器仍使用原来的灯列，
+  避免把板子拉得过宽。
 - 页面资源全部内嵌，不依赖 CDN 或 npm；后端直接调用 `redforge-core`。
 - Ctrl+S 把当前源码保存到 `examples/`。
 
-已知限制：目前是单文件编辑，还没有多文件工程和逐拍波形面板；实体七段套件和点阵
-屏是后续独立工作。这些排在 M5-b / M6。
+已知限制：目前是单文件编辑，还没有多文件工程和逐拍波形面板；点阵屏是后续独立工作。
+这些排在 M5-b / M6。
 
 细节见 [M5-a 技术报告](docs/technical-report-m5a.md) 与
 [ADR-0007](docs/adr/0007-local-web-studio.md)。
+
+### 实体七段套件（M5-b）
+
+```powershell
+cargo run -p redforge-core --example physical_from_dsl -- `
+  examples/seven_seg_kit.rf ..\redstone-harness\schems\auto_seven_seg_kit.schem `
+  ..\redstone-harness\specs\auto_seven_seg_kit.json
+```
+
+- `seven_seg_kit.rf` 把 `seg_in[6:0]` 直接接到 `seg[6:0]`，用来验收灯位与馈线；
+- 构建器自动把 7 盏灯按 a–g 摆成数码管，每段从西侧单独进线；
+- 馈线北/南放石头隔离，避免红石线变成 T 形后点不亮正东的灯；
+- MCHPRS harness 的 18 个用例（全灭、全亮、单段、0–9 图案）全部通过。
+
+完整的 0–9 译码器 `seven_seg.rf` 仍然可以物理构建，但 155 个位级门在现有 A* 布线器
+下会生成较大的板子；大设计默认保留灯列，实体七段布局只对小设计自动启用。
 
 ## 结构可视化导出（M3-a，保留）
 
@@ -329,8 +349,10 @@ node vanilla\features.js
       数码管预览、物理端口坐标
 - [x] M5-b（易学性）白话运算符 `and/or/xor/not`、Studio 学习面板与真值表生成器、
       零基础入门指南
+- [x] 实体七段套件：自定义 a–g 灯位、独立直通馈线与石隔离，MCHPRS harness
+      18/18 通过（`examples/seven_seg_kit.rf`）
 - [ ] M5-b 工作台增强：多文件工程、逐拍波形/时钟激励面板、失败定位与重跑
-- [ ] 实体七段套件：自定义灯位与扇出布线，harness 验收后单独发 `.schem`
+- [ ] 大译码器物理论证：把 155 门级七段译码器压进可接受的板面，或做分块拼接
 - [ ] M6 MCP Server + AI 集成：把编译、映射、布局、验证、导出、harness
       暴露为 MCP 工具，让 AI 能写 DSL、读诊断、跑原版验收并自动修复
 

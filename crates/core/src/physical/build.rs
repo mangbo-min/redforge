@@ -31,6 +31,47 @@ use super::{BlockPos, PhysicalBlock, PhysicalGrid, Shape};
 const CELL_WIDTH: u32 = 6;
 const CELL_DEPTH: u32 = 5;
 
+/// 输出夹具的排布方式。
+///
+/// 默认是右侧一列红石灯；`SevenSegment` 把 7 个输出位按 `a..g` 摆成
+/// 一个紧凑的七段数码管，每段一盏灯。后者适合 `output [6:0] seg` 的
+/// 译码器，粘贴后可以直接看出显示的数字。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputStyle {
+    /// 每个输出位一盏灯，沿板子右侧竖直排列。
+    #[default]
+    Columns,
+    /// 7 位输出按七段数码管形状摆放（bit 0 = a … bit 6 = g）。
+    SevenSegment,
+}
+
+/// 紧凑七段数码管的灯位（相对显示面板左上角，`(x, z)`）。
+///
+/// 每段只放一盏灯，保持扇出和 harness 用例都可控；灯位之间的间距保证
+/// 任何一段的馈线和它的南北隔离石都不会贴到另一段的灯：
+///
+/// ```text
+///             a
+///         f       b
+///             g
+///         e       c
+///             d
+/// ```
+const SEGMENT_LAMPS: [(u32, u32); 7] = [
+    (9, 0),   // a, bit 0
+    (15, 4),  // b, bit 1
+    (15, 12), // c, bit 2
+    (9, 16),  // d, bit 3
+    (3, 12),  // e, bit 4
+    (3, 4),   // f, bit 5
+    (9, 8),   // g, bit 6
+];
+
+/// 显示面板的尺寸与它和逻辑区之间的走线走廊宽度。
+const SEGMENT_PANEL_WIDTH: u32 = 16;
+const SEGMENT_PANEL_DEPTH: u32 = 18;
+const SEGMENT_PANEL_GAP: u32 = 8;
+
 /// 构建失败的原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildError {
@@ -49,6 +90,8 @@ pub enum BuildError {
         to: (u32, u32),
         net: String,
     },
+    /// 七段显示夹具要求正好 7 个输出位。
+    DisplayNeedsSevenOutputs { actual: usize },
     /// 板面尺寸溢出（极端大的设计）。
     TooLarge,
 }
@@ -70,6 +113,9 @@ impl fmt::Display for BuildError {
             ),
             BuildError::RouteFailed { from, to, net } => {
                 write!(f, "网络 `{net}` 从 {from:?} 到 {to:?} 布线失败")
+            }
+            BuildError::DisplayNeedsSevenOutputs { actual } => {
+                write!(f, "七段显示夹具需要正好 7 个输出位，当前有 {actual} 个")
             }
             BuildError::TooLarge => write!(f, "设计超出物理后端支持的板面尺寸"),
         }
@@ -563,9 +609,35 @@ struct BuildConfig {
 }
 
 /// 从位级网表生成完整电路。失败时自动换更宽的布线通道重试。
+///
+/// 输出名为 `seg` 且正好 7 位的设计会自动使用七段显示夹具；其他设计
+/// 仍是一列红石灯。需要强制选择时用 [`build_net_with_style`]。
 pub fn build(design: &BitDesign) -> Result<Built, BuildError> {
     let net = lower_to_nand(design)?;
     build_net(&net)
+}
+
+/// 自动选择输出夹具时，七段布局允许的最大 NAND 门数。
+///
+/// 七段面板会把输出网络拉到板子最右侧；对大译码器来说，额外的长线和
+/// 更宽的 A* 搜索空间代价很高。小设计（包括纯接线的套件）自动使用七段，
+/// 大设计保持原来的灯列，避免一次物理构建跑成“分钟级”。
+const DISPLAY_AUTO_MAX_GATES: usize = 32;
+
+/// 按网表输出自动选择输出夹具。
+pub fn detect_output_style(net: &NandNetlist) -> OutputStyle {
+    let seven_segment = net.outputs.len() == 7
+        && net.gates.len() <= DISPLAY_AUTO_MAX_GATES
+        && net
+            .outputs
+            .iter()
+            .enumerate()
+            .all(|(bit, out)| out.name == "seg" && out.bit == bit);
+    if seven_segment {
+        OutputStyle::SevenSegment
+    } else {
+        OutputStyle::Columns
+    }
 }
 
 /// 直接从 NAND 网表生成完整电路。
@@ -573,6 +645,16 @@ pub fn build(design: &BitDesign) -> Result<Built, BuildError> {
 /// 与 [`build`] 的区别是不再经过 DSL / 位级展开，便于单独测试 DFF 宏；
 /// 时序网表只尝试线性布局，因为按逻辑层分列需要无环拓扑序。
 pub fn build_net(net: &NandNetlist) -> Result<Built, BuildError> {
+    build_net_with_style(net, detect_output_style(net))
+}
+
+/// 显式指定输出夹具的构建入口。
+pub fn build_net_with_style(net: &NandNetlist, style: OutputStyle) -> Result<Built, BuildError> {
+    if style == OutputStyle::SevenSegment && net.outputs.len() != 7 {
+        return Err(BuildError::DisplayNeedsSevenOutputs {
+            actual: net.outputs.len(),
+        });
+    }
     let combinational = [
         BuildConfig {
             pitch_x: 16,
@@ -601,6 +683,27 @@ pub fn build_net(net: &NandNetlist) -> Result<Built, BuildError> {
             long_first: true,
             linear: true,
             per_row: 0,
+        },
+        BuildConfig {
+            pitch_x: 16,
+            pitch_z: 11,
+            long_first: false,
+            linear: false,
+            per_row: 12,
+        },
+        BuildConfig {
+            pitch_x: 16,
+            pitch_z: 11,
+            long_first: true,
+            linear: false,
+            per_row: 12,
+        },
+        BuildConfig {
+            pitch_x: 20,
+            pitch_z: 13,
+            long_first: false,
+            linear: false,
+            per_row: 8,
         },
         BuildConfig {
             pitch_x: 24,
@@ -684,7 +787,7 @@ pub fn build_net(net: &NandNetlist) -> Result<Built, BuildError> {
 
     let mut last = None;
     for config in configs {
-        match build_with_config(net, *config) {
+        match build_with_config(net, *config, style) {
             Ok(built) => return Ok(built),
             Err(err) => last = Some(err),
         }
@@ -692,7 +795,11 @@ pub fn build_net(net: &NandNetlist) -> Result<Built, BuildError> {
     Err(last.unwrap_or(BuildError::TooLarge))
 }
 
-fn build_with_config(net: &NandNetlist, cfg: BuildConfig) -> Result<Built, BuildError> {
+fn build_with_config(
+    net: &NandNetlist,
+    cfg: BuildConfig,
+    style: OutputStyle,
+) -> Result<Built, BuildError> {
     const LEFT: u32 = 10;
     const TOP: u32 = 6;
     const RIGHT: u32 = 16;
@@ -713,26 +820,48 @@ fn build_with_config(net: &NandNetlist, cfg: BuildConfig) -> Result<Built, Build
         let max_rows = rows.iter().copied().max().unwrap_or(0);
         (cols, rows, max_col, max_rows)
     } else {
-        let mut row_counts: HashMap<u32, u32> = HashMap::new();
+        // 按逻辑层分列；`per_row` 在这里表示最多折成多少列（0 = 不折）。
+        // 大译码器按层展开会得到 70+ 列、上千格宽的板子，A* 在那种板面上
+        // 几乎不可用。把列折回来、同列向下堆叠，可以显著缩小搜索空间。
+        let max_cols = if cfg.per_row == 0 {
+            u32::MAX
+        } else {
+            cfg.per_row
+        };
+        let mut col_rows: HashMap<u32, u32> = HashMap::new();
         let mut rows = Vec::with_capacity(net.gates.len());
         let mut cols = Vec::with_capacity(net.gates.len());
         for &layer in &layers {
-            let row = row_counts.entry(layer).or_insert(0);
+            let col = layer.saturating_sub(1) % max_cols;
+            let row = col_rows.entry(col).or_insert(0);
             rows.push(*row);
             *row += 1;
-            cols.push(layer.saturating_sub(1));
+            cols.push(col);
         }
         let max_col = cols.iter().copied().max().unwrap_or(0);
-        let max_rows = row_counts.values().copied().max().unwrap_or(0);
+        let max_rows = col_rows.values().copied().max().unwrap_or(0);
         (cols, rows, max_col, max_rows)
     };
 
     let input_bottom = 2 + net.inputs.len().saturating_sub(1) as u32 * INPUT_PITCH + 4;
-    let output_bottom = 2 + net.outputs.len().saturating_sub(1) as u32 * OUTPUT_PITCH + 4;
+    let output_bottom = if style == OutputStyle::Columns {
+        2 + net.outputs.len().saturating_sub(1) as u32 * OUTPUT_PITCH + 4
+    } else {
+        0
+    };
 
-    let width = LEFT + max_col * cfg.pitch_x + CELL_WIDTH + RIGHT;
+    let base_width = LEFT + max_col * cfg.pitch_x + CELL_WIDTH + RIGHT;
+    let mut width = base_width;
     let mut depth = TOP + max_rows * cfg.pitch_z + CELL_DEPTH + BOTTOM;
     depth = depth.max(input_bottom).max(output_bottom);
+    let panel_origin = if style == OutputStyle::SevenSegment {
+        let origin = (base_width + SEGMENT_PANEL_GAP, TOP);
+        width = origin.0 + SEGMENT_PANEL_WIDTH + 2;
+        depth = depth.max(origin.1 + SEGMENT_PANEL_DEPTH + 4);
+        Some(origin)
+    } else {
+        None
+    };
     if width > 4096 || depth > 4096 {
         return Err(BuildError::TooLarge);
     }
@@ -815,30 +944,75 @@ fn build_with_config(net: &NandNetlist, cfg: BuildConfig) -> Result<Built, Build
         });
     }
 
-    // 输出夹具：右侧一列红石灯，灯西侧留一格红石线作为布线终点。
-    let lamp_x = width - 2;
-    let goal_x = width - 3;
+    // 输出夹具的几何：
+    // * `Columns`：右侧一列灯，灯西侧是馈线，再西侧是布线终点；
+    // * `SevenSegment`：7 盏灯按 a..g 摆成数码管，每盏灯的馈线都从西侧
+    //   接入，同样预留「馈线 + 终点」两格，保证灯前最后一段是直通线。
+    #[derive(Clone, Copy)]
+    struct OutputFixture {
+        lamp: (u32, u32),
+        feed: (u32, u32),
+        goal: (u32, u32),
+    }
+    let fixtures: Vec<OutputFixture> = (0..net.outputs.len())
+        .map(|i| match style {
+            OutputStyle::Columns => {
+                let z = 2 + i as u32 * OUTPUT_PITCH;
+                OutputFixture {
+                    lamp: (width - 2, z),
+                    feed: (width - 3, z),
+                    goal: (width - 4, z),
+                }
+            }
+            OutputStyle::SevenSegment => {
+                let (ox, oz) = panel_origin.expect("seven-segment panel origin");
+                let (lx, lz) = SEGMENT_LAMPS[i];
+                let lamp = (ox + lx, oz + lz);
+                OutputFixture {
+                    lamp,
+                    feed: (lamp.0 - 1, lamp.1),
+                    goal: (lamp.0 - 2, lamp.1),
+                }
+            }
+        })
+        .collect();
+
     let mut outputs = Vec::with_capacity(net.outputs.len());
     for (i, out) in net.outputs.iter().enumerate() {
-        let z = 2 + i as u32 * OUTPUT_PITCH;
+        let OutputFixture { lamp, feed, goal } = fixtures[i];
         grid.set(
-            BlockPos::new(lamp_x, 1, z),
+            BlockPos::new(lamp.0, 1, lamp.1),
             PhysicalBlock::RedstoneLamp { lit: false },
         );
-        grid.set(BlockPos::new(goal_x, 1, z), dust());
-        // 灯会被四邻红石线点亮；除本输出网络的终点列外，禁止别的网络靠近。
-        block_around(&mut blocked, lamp_x, z, width, depth);
+        grid.set(BlockPos::new(feed.0, 1, feed.1), dust());
+        // 灯会被四邻红石线点亮；除本输出网络的馈线格外，禁止别的网络靠近。
+        block_around(&mut blocked, lamp.0, lamp.1, width, depth);
+        if style == OutputStyle::SevenSegment {
+            // 馈线必须是纯西—东直通。只靠 `blocked` 会把上下两格在所有高度
+            // 都封死，七段面板太密时容易布不通。改成在馈线北/南放石头：
+            // 逻辑平面和一层桥都进不来，但二层桥仍可从石头上方跨过；馈线
+            // 头顶没有红石线，形状不会被改成 Up。
+            for dz in [-1i64, 1] {
+                let z = feed.1 as i64 + dz;
+                if z >= 0 && (z as u32) < depth {
+                    let guard = BlockPos::new(feed.0, 1, z as u32);
+                    if grid.get(guard).is_none() {
+                        grid.set(guard, PhysicalBlock::Stone);
+                    }
+                }
+            }
+        }
         if out.signal == Signal::Const(true) {
             grid.set(
-                BlockPos::new(goal_x - 1, 1, z),
+                BlockPos::new(goal.0, 1, goal.1),
                 PhysicalBlock::RedstoneBlock,
             );
-            block_around(&mut blocked, goal_x - 1, z, width, depth);
+            block_around(&mut blocked, goal.0, goal.1, width, depth);
         }
         outputs.push(BuiltOutput {
             name: out.name.clone(),
             bit: out.bit,
-            lamp: (lamp_x, z),
+            lamp,
             signal: out.signal,
         });
     }
@@ -864,13 +1038,13 @@ fn build_with_config(net: &NandNetlist, cfg: BuildConfig) -> Result<Built, Build
         if out.signal == Signal::Const(false) || out.signal == Signal::Const(true) {
             continue;
         }
-        let z = 2 + i as u32 * OUTPUT_PITCH;
-        // 灯西侧那一格必须是「直通」红石线。MCHPRS（以及部分版本的原版判定）
+        let OutputFixture { feed, goal, .. } = fixtures[i];
+        // 灯前那一格必须是「直通」红石线。MCHPRS（以及部分版本的原版判定）
         // 里，纯水平拐角（南北 + 东）不会点亮正东的红石灯，而直通或「上台阶 + 东」
-        // 会。因此把灯前第二格作为布线终点，并预留灯前第一格，保证它是直的。
+        // 会。因此把馈线前一格作为布线终点，并预置馈线，保证它是直的。
         nets.entry(out.signal).or_default().push(Sink {
-            goal: (goal_x - 1, z),
-            own: vec![(goal_x, z), (goal_x - 1, z)],
+            goal,
+            own: vec![feed, goal],
         });
     }
 
@@ -1308,5 +1482,60 @@ mod tests {
                 other => panic!("expected dust west of {out:?}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn seven_segment_output_uses_the_digit_layout() {
+        // 直接驱动 7 位输出，避免在单元测试里构建完整译码器（那属于物理
+        // 端到端验收，成本高）；这里只检查夹具几何和馈线形状。
+        let src = "module m(input [6:0] value, output [6:0] seg) { assign seg = value; }";
+        let design = design_of(src);
+        let net = lower_to_nand(&design).expect("lower");
+        assert_eq!(net.outputs.len(), 7);
+        assert_eq!(detect_output_style(&net), OutputStyle::SevenSegment);
+
+        let built = build(&design).expect("build seven-segment display");
+        assert_eq!(built.outputs.len(), 7);
+        assert_eq!(built.grid.verify(), Vec::new());
+        assert_eq!(built.inputs.len(), 7);
+
+        let base_lamp = built.outputs[0].lamp;
+        let base_local = SEGMENT_LAMPS[0];
+        for (i, out) in built.outputs.iter().enumerate() {
+            let expected = (
+                base_lamp.0 + SEGMENT_LAMPS[i].0 - base_local.0,
+                base_lamp.1 + SEGMENT_LAMPS[i].1 - base_local.1,
+            );
+            assert_eq!(
+                out.lamp, expected,
+                "segment {i} should sit at its a..g position"
+            );
+            let lamp = BlockPos::new(out.lamp.0, 1, out.lamp.1);
+            assert!(
+                matches!(
+                    built.grid.get(lamp),
+                    Some(PhysicalBlock::RedstoneLamp { .. })
+                ),
+                "missing lamp for segment {i}"
+            );
+            let feed = BlockPos::new(out.lamp.0 - 1, 1, out.lamp.1);
+            match built.grid.get(feed) {
+                Some(PhysicalBlock::Dust { east, west, .. }) => {
+                    assert_eq!(*east, Shape::Side, "segment {i} feed must face east");
+                    assert_eq!(*west, Shape::Side, "segment {i} feed must be straight");
+                }
+                other => panic!("expected dust west of segment {i}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn seven_segment_style_rejects_a_non_seven_bit_output() {
+        let design = design_of("module m(input a, output [3:0] y) { assign y = {a, a, a, a}; }");
+        let net = lower_to_nand(&design).expect("lower");
+        assert!(matches!(
+            build_net_with_style(&net, OutputStyle::SevenSegment),
+            Err(BuildError::DisplayNeedsSevenOutputs { actual: 4 })
+        ));
     }
 }

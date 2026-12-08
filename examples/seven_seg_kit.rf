@@ -1,0 +1,11 @@
+// 示例：实体七段套件。
+//
+// 七根段输入直接驱动七盏灯，Studio 会自动把输出排成 a..g 的数码管形状。
+// 这是最小可验收版本：没有译码逻辑，专门用来验证灯位、馈线和扇出。
+// 完整的 0-9 译码器见 seven_seg.rf。
+module seven_seg_kit (
+  input  [6:0] seg_in,
+  output [6:0] seg
+) {
+  assign seg = seg_in;
+}

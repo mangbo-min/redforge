@@ -147,6 +147,17 @@ case (value) {
 
 `4'd0` 是“4 位十进制 0”，`7'b0111111` 是“7 位二进制”。每一段对应 a–g 一根线。
 
+想把七段灯真正放进红石世界，可以先打开 `examples/seven_seg_kit.rf`：它把
+`seg_in[6:0]` 直接接到 `seg[6:0]`，`redforge physical` 会自动把 7 盏灯摆成
+a–g 数码管。先用拉杆逐段点亮，确认灯位和接线，再接译码器。
+
+```powershell
+redforge physical examples/seven_seg_kit.rf -o seven_seg_kit.schem
+```
+
+完整的 `seven_seg.rf` 译码器在 Studio 里可以直接预览数字；它的物理板子更大，
+当前仍按原来的灯列输出。
+
 ## 8. 时序：记住上一个状态
 
 组合电路只看当前输入。要让电路“记住”东西，需要时钟：
