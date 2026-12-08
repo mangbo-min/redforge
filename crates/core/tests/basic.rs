@@ -117,6 +117,19 @@ fn sensitivity_list_accepts_or_keyword() {
 }
 
 #[test]
+fn beginner_examples_compile_cleanly() {
+    for src in [
+        include_str!("../../../examples/majority3.rf"),
+        include_str!("../../../examples/mux1.rf"),
+    ] {
+        let (_, net, bag) = compile_source(src, None);
+        assert!(!bag.has_errors(), "errors: {:?}", bag.items);
+        assert_eq!(bag.warning_count(), 0, "warnings: {:?}", bag.items);
+        assert!(net.gate_count() > 0);
+    }
+}
+
+#[test]
 fn out_of_range_index_warns() {
     let src = "module m(input [3:0] a, output y) { assign y = a[9]; }";
     let (_, _, bag) = compile_source(src, None);

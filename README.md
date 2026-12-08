@@ -49,6 +49,8 @@ redforge/
 │   ├── parity3.rf      3 位奇偶校验（自动生成红石）
 │   ├── full_adder.rf   1 位全加器（自动生成红石）
 │   ├── seven_seg.rf    七段数码管译码（组合 always + case）
+│   ├── majority3.rf    三输入多数表决（白话运算符 and/or）
+│   ├── mux1.rf         二选一（三目运算符 ? :）
 │   ├── register1.rf    1 位寄存器（时序 + 异步复位）
 │   ├── counter1.rf     1 位翻转计数器（时序 + 同步复位）
 │   ├── dff_simple.rf   最简 D 触发器（逐边沿捕获/保持）

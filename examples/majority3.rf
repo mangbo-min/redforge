@@ -1,0 +1,10 @@
+// 三输入多数表决：至少两个输入为 1 时输出 1。
+// 用白话运算符 and / or 编写，等价于 (a & b) | (a & c) | (b & c)。
+module majority3 (
+  input  a,
+  input  b,
+  input  c,
+  output y
+) {
+  assign y = (a and b) or (a and c) or (b and c);
+}

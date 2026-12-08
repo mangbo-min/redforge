@@ -1,0 +1,10 @@
+// 二选一：sel=0 时输出 a，sel=1 时输出 b。
+// 用三目运算符 ? : 表达，读作“sel 为真取 b，否则取 a”。
+module mux1 (
+  input  a,
+  input  b,
+  input  sel,
+  output y
+) {
+  assign y = sel ? b : a;
+}
