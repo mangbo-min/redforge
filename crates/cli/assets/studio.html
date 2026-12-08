@@ -70,6 +70,7 @@
       <nav class="tabs">
         <button data-tab="diag" class="active">诊断</button>
         <button data-tab="stats">统计</button>
+        <button data-tab="io">I/O</button>
         <button data-tab="preview">布局</button>
       </nav>
 
@@ -83,6 +84,41 @@
         <dl id="stats" class="stats">
           <dt>状态</dt><dd class="muted">还没有编译。</dd>
         </dl>
+      </div>
+
+      <div id="tab-io" class="tab-panel io-panel">
+        <section class="io-section">
+          <h3>输入激励 <span class="muted">组合求值</span></h3>
+          <div id="io-inputs" class="io-inputs">
+            <p class="muted">还没有编译。</p>
+          </div>
+          <div class="io-actions">
+            <button id="btn-eval" class="small">求值</button>
+            <button id="btn-eval-zero" class="small">清零</button>
+          </div>
+          <p id="io-note" class="muted"></p>
+        </section>
+
+        <section class="io-section">
+          <h3>输出</h3>
+          <div id="io-outputs" class="io-outputs">
+            <p class="muted">求值后显示输出。</p>
+          </div>
+          <div id="seg-wrap" class="seg-wrap" hidden>
+            <canvas id="seg-canvas" width="160" height="260"></canvas>
+            <div>
+              <p class="seg-title">七段显示预览</p>
+              <p id="seg-note" class="muted">seg[6:0] → a b c d e f g</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="io-section">
+          <h3>物理端口</h3>
+          <div id="port-map" class="port-map">
+            <p class="muted">物理构建后显示拉杆/灯坐标。</p>
+          </div>
+        </section>
       </div>
 
       <div id="tab-preview" class="tab-panel preview-panel">

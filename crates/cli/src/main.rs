@@ -354,6 +354,27 @@ fn run_physical(path: &str, src: &str, top: Option<&str>, out: Option<&str>) -> 
         built.outputs.len()
     );
     println!();
+    println!("输入端口（拉杆，y=1）:");
+    if built.inputs.is_empty() {
+        println!("  （无）");
+    }
+    for input in &built.inputs {
+        println!(
+            "  {}[{}] -> ({}, 1, {})",
+            input.name, input.bit, input.lever.0, input.lever.1
+        );
+    }
+    println!("输出端口（红石灯，y=1）:");
+    if built.outputs.is_empty() {
+        println!("  （无）");
+    }
+    for output in &built.outputs {
+        println!(
+            "  {}[{}] -> ({}, 1, {})",
+            output.name, output.bit, output.lamp.0, output.lamp.1
+        );
+    }
+    println!();
 
     // 规模 / 高度 / 版本边界检查。MCHPRS 默认 plot 约 512 格见方，
     // 超出的板子会被裁掉；原版世界高度 384，但物理后端只用到 y≤3。

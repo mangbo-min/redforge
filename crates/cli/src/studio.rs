@@ -217,6 +217,7 @@ fn route(request: &Request, root: &Path) -> Response {
         ("GET", "/api/examples") => json_response(200, &list_examples(root)),
         ("GET", "/api/example") => example_response(request, root),
         ("POST", "/api/compile") => compile_response(request),
+        ("POST", "/api/eval") => eval_response(request),
         ("POST", "/api/physical") => physical_response(request, root),
         ("POST", "/api/save") => save_response(request, root),
         ("GET", "/favicon.ico") => Response {
@@ -283,6 +284,15 @@ struct SaveRequest {
     source: String,
 }
 
+#[derive(Deserialize)]
+struct EvalRequest {
+    source: String,
+    #[serde(default)]
+    top: Option<String>,
+    #[serde(default)]
+    inputs: BTreeMap<String, Value>,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -301,6 +311,61 @@ fn compile_response(request: &Request) -> Response {
             "ok": ok,
             "diags": diags_json(&analysis.bag),
             "stats": stats_json(&analysis),
+            "elapsedMs": started.elapsed().as_millis(),
+        }),
+    )
+}
+
+/// 组合求值：给定一组输入值，直接算输出。
+///
+/// 这里走的是 NAND 降级后的 `eval`，和物理布线共用同一份网表；因此它不是
+/// 另写一套仿真器。时序设计含反馈环，组合 `eval` 不适用，留给 M5-b 的
+/// 逐拍波形面板。
+fn eval_response(request: &Request) -> Response {
+    let body: EvalRequest = match parse_json(request) {
+        Ok(v) => v,
+        Err(res) => return res,
+    };
+    let started = Instant::now();
+    let analysis = analyze(&body.source, body.top.as_deref());
+    let diags = diags_json(&analysis.bag);
+    let stats = stats_json(&analysis);
+    if analysis.bag.has_errors() {
+        return json_response(200, &json!({ "ok": false, "diags": diags, "stats": stats }));
+    }
+    let Some(nand) = analysis.nand.as_ref() else {
+        return json_response(
+            200,
+            &json!({ "ok": false, "diags": diags, "stats": stats, "error": "没有可求值的 NAND 网表" }),
+        );
+    };
+    if nand.sequential {
+        return json_response(
+            200,
+            &json!({
+                "ok": false,
+                "diags": diags,
+                "stats": stats,
+                "error": "时序设计需要逐拍激励；组合求值只支持纯组合电路（波形面板在 M5-b）",
+            }),
+        );
+    }
+
+    let mut input_bits = Vec::with_capacity(nand.inputs.len());
+    for bit in &nand.inputs {
+        input_bits.push(input_value(body.inputs.get(&bit.name), bit.bit));
+    }
+    let output_bits = nand.eval(&input_bits);
+    let outputs = output_values_json(&analysis.net, nand, &output_bits);
+    let inputs = input_values_json(&analysis.net, &body.inputs);
+    json_response(
+        200,
+        &json!({
+            "ok": true,
+            "diags": diags,
+            "stats": stats,
+            "inputs": inputs,
+            "outputs": outputs,
             "elapsedMs": started.elapsed().as_millis(),
         }),
     )
@@ -369,6 +434,7 @@ fn physical_response(request: &Request, root: &Path) -> Response {
                         "buildMs": build_started.elapsed().as_millis(),
                         "elapsedMs": started.elapsed().as_millis(),
                     },
+                    "ports": ports_json(&built),
                     "layers": layers_json(&built),
                 }),
             )
@@ -475,6 +541,100 @@ fn port_list(net: &Netlist, dir: Direction) -> Value {
             .map(|p| json!({ "name": p.name, "width": p.width }))
             .collect(),
     )
+}
+
+/// 物理端口表：Studio 用来显示每个输入/输出位对应的拉杆/灯坐标。
+fn ports_json(built: &Built) -> Value {
+    let inputs: Vec<Value> = built
+        .inputs
+        .iter()
+        .map(|input| {
+            json!({
+                "name": input.name,
+                "bit": input.bit,
+                "kind": "lever",
+                "x": input.lever.0,
+                "y": 1,
+                "z": input.lever.1,
+            })
+        })
+        .collect();
+    let outputs: Vec<Value> = built
+        .outputs
+        .iter()
+        .map(|output| {
+            json!({
+                "name": output.name,
+                "bit": output.bit,
+                "kind": "lamp",
+                "x": output.lamp.0,
+                "y": 1,
+                "z": output.lamp.1,
+            })
+        })
+        .collect();
+    json!({ "inputs": inputs, "outputs": outputs })
+}
+
+/// 从 JSON 输入里取一个端口的第 `bit` 位。支持整数和布尔值。
+fn input_value(value: Option<&Value>, bit: usize) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    if let Some(flag) = value.as_bool() {
+        return bit == 0 && flag;
+    }
+    let raw = value.as_u64().unwrap_or(0);
+    bit < 64 && (raw >> bit) & 1 == 1
+}
+
+fn input_values_json(net: &Netlist, inputs: &BTreeMap<String, Value>) -> Value {
+    let values: Vec<Value> = net
+        .ports
+        .iter()
+        .filter(|port| port.dir == Direction::Input)
+        .map(|port| {
+            let raw = inputs.get(&port.name);
+            let mut value = 0u64;
+            let mut bits = Vec::with_capacity(port.width);
+            for bit in 0..port.width {
+                let flag = input_value(raw, bit);
+                if flag && bit < 64 {
+                    value |= 1u64 << bit;
+                }
+                bits.push(flag);
+            }
+            json!({ "name": port.name, "width": port.width, "value": value, "bits": bits })
+        })
+        .collect();
+    Value::Array(values)
+}
+
+fn output_values_json(net: &Netlist, nand: &NandNetlist, bits: &[bool]) -> Value {
+    let values: Vec<Value> = net
+        .ports
+        .iter()
+        .filter(|port| port.dir == Direction::Output)
+        .map(|port| {
+            let mut value = 0u64;
+            let mut out_bits = Vec::with_capacity(port.width);
+            for bit in 0..port.width {
+                let flag = nand
+                    .outputs
+                    .iter()
+                    .position(|output| output.name == port.name && output.bit == bit)
+                    .and_then(|index| bits.get(index))
+                    .copied()
+                    .unwrap_or(false);
+                if flag && bit < 64 {
+                    value |= 1u64 << bit;
+                }
+                out_bits.push(flag);
+            }
+            json!({ "name": port.name, "width": port.width, "value": value, "bits": out_bits })
+        })
+        .collect();
+    Value::Array(values)
 }
 
 fn layers_json(built: &Built) -> Value {
@@ -752,6 +912,71 @@ mod tests {
         let value = body_json(&response);
         assert_eq!(value["ok"], false);
         assert!(!value["diags"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn eval_endpoint_evaluates_combinational_logic() {
+        let body = json!({
+            "source": "module m(input a, input b, output y) { assign y = a ^ b; }",
+            "inputs": { "a": 1, "b": 0 }
+        })
+        .to_string();
+        let request = post("/api/eval", &body);
+        let response = route(&request, Path::new("."));
+        assert_eq!(response.status, 200);
+        let value = body_json(&response);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["outputs"][0]["name"], "y");
+        assert_eq!(value["outputs"][0]["value"], 1);
+    }
+
+    #[test]
+    fn eval_endpoint_decodes_seven_segment_digit() {
+        let body = json!({
+            "source": include_str!("../../../examples/seven_seg.rf"),
+            "inputs": { "value": 3 }
+        })
+        .to_string();
+        let request = post("/api/eval", &body);
+        let response = route(&request, Path::new("."));
+        let value = body_json(&response);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["outputs"][0]["name"], "seg");
+        assert_eq!(value["outputs"][0]["width"], 7);
+        // 3 -> 7'b1001111 = 0b1001111。
+        assert_eq!(value["outputs"][0]["value"], 0b1001111);
+    }
+
+    #[test]
+    fn eval_endpoint_rejects_sequential_designs() {
+        let body = json!({
+            "source": include_str!("../../../examples/counter1.rf"),
+            "inputs": {}
+        })
+        .to_string();
+        let request = post("/api/eval", &body);
+        let response = route(&request, Path::new("."));
+        let value = body_json(&response);
+        assert_eq!(value["ok"], false);
+        assert!(value["error"].as_str().unwrap().contains("时序"));
+    }
+
+    #[test]
+    fn physical_endpoint_returns_port_coordinates() {
+        let request = post(
+            "/api/physical",
+            r#"{"source":"module m(input a, input b, output y) { assign y = a ^ b; }","save":false}"#,
+        );
+        let response = route(&request, Path::new("."));
+        let value = body_json(&response);
+        assert_eq!(value["ok"], true);
+        let inputs = value["ports"]["inputs"].as_array().unwrap();
+        let outputs = value["ports"]["outputs"].as_array().unwrap();
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(inputs[0]["kind"], "lever");
+        assert_eq!(outputs[0]["kind"], "lamp");
+        assert_eq!(inputs[0]["y"], 1);
     }
 
     #[test]

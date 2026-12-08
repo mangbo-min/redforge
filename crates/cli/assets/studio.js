@@ -27,6 +27,15 @@ const els = {
   canvas: $('canvas'),
   canvasWrap: $('canvas-wrap'),
   previewNote: $('preview-note'),
+  ioInputs: $('io-inputs'),
+  ioOutputs: $('io-outputs'),
+  ioNote: $('io-note'),
+  eval: $('btn-eval'),
+  evalZero: $('btn-eval-zero'),
+  segWrap: $('seg-wrap'),
+  segCanvas: $('seg-canvas'),
+  segNote: $('seg-note'),
+  portMap: $('port-map'),
   toast: $('toast'),
 }
 
@@ -67,6 +76,9 @@ const state = {
   size: [0, 0, 0],
   layer: 0,
   lastStats: null,
+  evalBusy: false,
+  lastEval: null,
+  lastPorts: null,
 }
 
 function escapeHtml(value) {
@@ -251,15 +263,18 @@ async function compile() {
   if (state.busy) return
   setBusy(true, '编译中…')
   const started = performance.now()
+  let autoEval = false
   try {
     const result = await api('/api/compile', { source: els.code.value, top: topName() })
     renderDiagnostics(result.diags || [])
     renderStats(result.stats)
+    renderIo(result.stats)
     state.lastStats = result.stats
     const elapsed = result.elapsedMs ?? Math.round(performance.now() - started)
     if (result.ok) {
       setStatus('ok', `编译通过 · ${elapsed > 0 ? `${elapsed} ms` : '<1 ms'}`)
       switchTab('stats')
+      autoEval = !result.stats.sequential
     } else {
       setStatus('err', '编译失败')
       switchTab('diag')
@@ -270,6 +285,7 @@ async function compile() {
   } finally {
     setBusy(false)
   }
+  if (autoEval) evalIo()
 }
 
 async function physical() {
@@ -290,6 +306,7 @@ async function physical() {
       toast(result.error || '物理构建失败')
       return
     }
+    renderPortMap(result.ports)
     switchTab('preview')
     setupPreview(result)
     const elapsed = result.physical.elapsedMs ?? 0
@@ -399,6 +416,202 @@ function renderStats(stats, physicalInfo) {
   els.moduleLabel.textContent = stats.module ? `${stats.module} · ${stats.bitGates} 位级门` : ''
 }
 
+function renderIo(stats) {
+  state.lastEval = null
+  els.segWrap.hidden = true
+  els.ioOutputs.innerHTML = '<p class="muted">求值后显示输出。</p>'
+  if (!stats) {
+    els.ioInputs.innerHTML = '<p class="muted">还没有编译。</p>'
+    els.ioNote.textContent = ''
+    els.eval.disabled = true
+    els.evalZero.disabled = true
+    return
+  }
+  const inputs = stats.inputs || []
+  els.ioInputs.innerHTML = ''
+  if (!inputs.length) {
+    els.ioInputs.innerHTML = '<p class="muted">当前设计没有输入端口。</p>'
+  } else {
+    for (const port of inputs) {
+      const row = document.createElement('div')
+      row.className = 'io-row'
+      const label = document.createElement('label')
+      label.textContent = port.width > 1 ? `${port.name}[${port.width - 1}:0]` : port.name
+      const input = document.createElement('input')
+      input.dataset.port = port.name
+      if (port.width > 1) {
+        input.type = 'number'
+        input.min = '0'
+        input.max = String(Math.pow(2, port.width) - 1)
+        input.value = '0'
+        input.step = '1'
+      } else {
+        input.type = 'checkbox'
+        input.checked = false
+      }
+      row.append(label, input)
+      els.ioInputs.appendChild(row)
+    }
+  }
+  const sequential = !!stats.sequential
+  els.eval.disabled = sequential
+  els.evalZero.disabled = sequential
+  els.ioNote.textContent = sequential
+    ? '时序设计暂不支持组合求值；M5-b 会增加逐拍波形与时钟激励。'
+    : '输入值按端口宽度解释，bit 0 在最低位。'
+}
+
+function readIoInputs() {
+  const values = {}
+  els.ioInputs.querySelectorAll('[data-port]').forEach((input) => {
+    values[input.dataset.port] = input.type === 'checkbox'
+      ? (input.checked ? 1 : 0)
+      : (Number(input.value) || 0)
+  })
+  return values
+}
+
+function zeroIoInputs() {
+  els.ioInputs.querySelectorAll('[data-port]').forEach((input) => {
+    if (input.type === 'checkbox') input.checked = false
+    else input.value = '0'
+  })
+}
+
+async function evalIo() {
+  if (state.evalBusy || state.busy || !state.lastStats) return
+  state.evalBusy = true
+  els.eval.disabled = true
+  els.evalZero.disabled = true
+  els.ioNote.textContent = '求值中…'
+  try {
+    const result = await api('/api/eval', {
+      source: els.code.value,
+      top: topName(),
+      inputs: readIoInputs(),
+    })
+    renderDiagnostics(result.diags || [])
+    if (!result.ok) {
+      els.ioOutputs.innerHTML = `<p class="muted">${escapeHtml(result.error || '求值失败')}</p>`
+      els.ioNote.textContent = result.error || '求值失败'
+      return
+    }
+    state.lastEval = result
+    renderEvalOutputs(result.outputs || [])
+    const elapsed = result.elapsedMs ?? 0
+    els.ioNote.textContent = `求值完成 · ${elapsed > 0 ? `${elapsed} ms` : '<1 ms'}`
+  } catch (error) {
+    els.ioNote.textContent = error.message
+    toast(error.message)
+  } finally {
+    state.evalBusy = false
+    const sequential = !!(state.lastStats && state.lastStats.sequential)
+    els.eval.disabled = sequential
+    els.evalZero.disabled = sequential
+  }
+}
+
+function renderEvalOutputs(outputs) {
+  els.ioOutputs.innerHTML = ''
+  if (!outputs.length) {
+    els.ioOutputs.innerHTML = '<p class="muted">当前设计没有输出端口。</p>'
+    els.segWrap.hidden = true
+    return
+  }
+  for (const output of outputs) {
+    const row = document.createElement('div')
+    row.className = 'io-output'
+    const name = document.createElement('code')
+    name.textContent = output.name
+    const value = document.createElement('span')
+    value.className = 'io-value'
+    value.textContent = output.width > 1
+      ? `${output.value} / 0x${Number(output.value).toString(16).toUpperCase()}`
+      : String(output.value)
+    const bits = document.createElement('span')
+    bits.className = 'io-bits'
+    bits.textContent = output.bits.slice().reverse().map((bit) => (bit ? '1' : '0')).join('')
+    row.append(name, value, bits)
+    els.ioOutputs.appendChild(row)
+  }
+
+  const seg = outputs.find((output) => output.name === 'seg' && output.width === 7)
+  if (seg) {
+    drawSeg(seg.bits)
+    els.segWrap.hidden = false
+    els.segNote.textContent =
+      `seg = 0b${seg.bits.slice().reverse().map((bit) => (bit ? '1' : '0')).join('')}`
+  } else {
+    els.segWrap.hidden = true
+  }
+}
+
+function drawSeg(bits) {
+  const canvas = els.segCanvas
+  const width = 160
+  const height = 260
+  const dpr = window.devicePixelRatio || 1
+  canvas.width = Math.round(width * dpr)
+  canvas.height = Math.round(height * dpr)
+  canvas.style.width = `${width}px`
+  canvas.style.height = `${height}px`
+  const ctx = canvas.getContext('2d')
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  ctx.fillStyle = '#080b10'
+  ctx.fillRect(0, 0, width, height)
+  const segments = [
+    [30, 20, 130, 20],   // a
+    [140, 30, 140, 120], // b
+    [140, 140, 140, 230],// c
+    [30, 240, 130, 240], // d
+    [20, 140, 20, 230],  // e
+    [20, 30, 20, 120],   // f
+    [30, 130, 130, 130], // g
+  ]
+  ctx.lineCap = 'round'
+  ctx.lineWidth = 18
+  const stroke = ([x1, y1, x2, y2]) => {
+    ctx.beginPath()
+    ctx.moveTo(x1, y1)
+    ctx.lineTo(x2, y2)
+    ctx.stroke()
+  }
+  ctx.strokeStyle = '#263243'
+  ctx.shadowBlur = 0
+  segments.forEach(stroke)
+  ctx.strokeStyle = '#ff5c5c'
+  ctx.shadowColor = '#ff5c5c'
+  ctx.shadowBlur = 12
+  segments.forEach((segment, index) => {
+    if (bits[index]) stroke(segment)
+  })
+  ctx.shadowBlur = 0
+}
+
+function renderPortMap(ports) {
+  state.lastPorts = ports
+  if (!ports) return
+  const groups = [
+    ['输入（拉杆）', ports.inputs || []],
+    ['输出（红石灯）', ports.outputs || []],
+  ]
+  let html = ''
+  for (const [title, list] of groups) {
+    html += `<div class="port-group"><div class="port-title">${title}</div><ul>`
+    if (!list.length) {
+      html += '<li class="muted">（无）</li>'
+    }
+    for (const port of list) {
+      const kind = port.kind === 'lamp' ? '红石灯' : '拉杆'
+      html += `<li><code>${escapeHtml(port.name)}[${port.bit}]</code>` +
+        `<span class="port-kind">${kind}</span>` +
+        `<span class="port-pos">(${port.x}, ${port.y}, ${port.z})</span></li>`
+    }
+    html += '</ul></div>'
+  }
+  els.portMap.innerHTML = html
+}
+
 function setupPreview(result) {
   state.layers = Array.isArray(result.layers) ? result.layers : []
   state.size = (result.physical && result.physical.size) || [0, 0, 0]
@@ -490,6 +703,12 @@ function switchTab(name) {
   if (name === 'preview') {
     requestAnimationFrame(drawPreview)
   }
+  if (name === 'io' && state.lastEval) {
+    const seg = (state.lastEval.outputs || []).find(
+      (output) => output.name === 'seg' && output.width === 7,
+    )
+    if (seg) requestAnimationFrame(() => drawSeg(seg.bits))
+  }
 }
 
 function bind() {
@@ -548,6 +767,11 @@ function bind() {
   els.compile.addEventListener('click', compile)
   els.physical.addEventListener('click', physical)
   els.save.addEventListener('click', save)
+  els.eval.addEventListener('click', evalIo)
+  els.evalZero.addEventListener('click', () => {
+    zeroIoInputs()
+    evalIo()
+  })
   els.layer.addEventListener('input', () => {
     state.layer = Number(els.layer.value)
     els.layerLabel.textContent = String(state.layer)

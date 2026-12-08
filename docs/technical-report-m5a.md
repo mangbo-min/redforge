@@ -55,7 +55,8 @@ redforge-core：编译 → 位级展开 → NAND → 布局布线 → .schem
 | GET | `/api/examples` | `["xor1", "counter1", ...]` |
 | GET | `/api/example?name=xor1` | `{name, source}` |
 | POST | `/api/compile` | `{ok, diags, stats, elapsedMs}` |
-| POST | `/api/physical` | `{ok, diags, stats, physical, layers}` |
+| POST | `/api/eval` | `{ok, diags, stats, inputs, outputs, elapsedMs}` 或 `{ok:false, error, stats}` |
+| POST | `/api/physical` | `{ok, diags, stats, physical, layers, ports}` |
 | POST | `/api/save` | `{ok, name, path}` |
 | GET | `/api/health` | `{ok, name, version}` |
 
@@ -91,6 +92,21 @@ redforge-core：编译 → 位级展开 → NAND → 布局布线 → .schem
 
 `layers` 按 Y 分层，方块用 `[x, z, kind]` 压缩；kind 取
 `stone` / `dust` / `repeater` / `torch` / `lamp` / `lever` / `block`。
+
+同一响应还带 `ports`，列出物理端口坐标：
+
+```json
+{
+  "ports": {
+    "inputs": [{ "name": "a", "bit": 0, "kind": "lever", "x": 1, "y": 1, "z": 2 }],
+    "outputs": [{ "name": "y", "bit": 0, "kind": "lamp", "x": 78, "y": 1, "z": 2 }]
+  }
+}
+```
+
+`/api/eval` 只做一次组合求值，请求体是 `{source, top, inputs}`，`inputs` 用
+`{端口名: 整数或 0/1}`。纯组合电路返回每个输出的 `value` 与按位展开的 `bits`
+（bit 0 在最低位）；时序设计会拒绝并说明“需要逐拍激励”。
 
 ### 3.3 文件与安全
 
@@ -140,17 +156,35 @@ redforge-core：编译 → 位级展开 → NAND → 布局布线 → .schem
 
 “适应宽度”使用浮点缩放，宽度始终贴合面板；大板不会出现横向滚动条。
 
+### 4.4 I/O 面板与七段预览
+
+- 编译后按端口宽度生成输入控件：1 位端口是复选框，多位端口是带上下界的数字框；
+- “求值”把当前激励发给 `/api/eval`，组合电路立即回填输出值、十六进制和二进制位；
+- 编译纯组合电路后会自动求值一次，省去手动点按钮；
+- 输出里有名为 `seg`、宽度为 7 的端口时，额外在 Canvas 上按 `seg[0..6] = a.b.c.d.e.f.g`
+  画出七段数码管，点亮的段用红色发光，未点亮段保留暗色轮廓；
+- 物理构建后 `ports` 渲染成“输入（拉杆）/ 输出（红石灯）”坐标表，坐标格式为
+  `(x, y, z)`，与 `redforge physical` 的终端输出一致。
+
+七段预览是**纯组合**的软件可视化，不需要显存；它不是实体电路。把七段数码管真正
+做成红石（自定义灯位、扇出与布线、harness 验收）是后续独立任务，点阵大屏更是单独
+项目：主电路只通过 `addr/data/we` 写显存，扫描刷新由显示控制器负责。
+
 ## 5. 验证
 
 ### 5.1 单元测试
 
-`cargo test -p redforge-cli` 新增 5 个测试：
+`cargo test -p redforge-cli` 新增 9 个测试：
 
 - `percent_decodes_utf8_and_plus`
 - `compile_endpoint_accepts_valid_source`
 - `compile_endpoint_reports_syntax_errors`
 - `save_rejects_path_traversal`
 - `safe_stem_accepts_common_names`
+- `eval_endpoint_evaluates_combinational_logic`
+- `eval_endpoint_rejects_sequential_designs`
+- `eval_endpoint_decodes_seven_segment_digit`
+- `physical_endpoint_returns_port_coordinates`
 
 ### 5.2 端到端手测
 
@@ -166,6 +200,10 @@ redforge-core：编译 → 位级展开 → NAND → 布局布线 → .schem
 | 导出 | `redforge-out/counter1.schem` 写入成功 |
 | 语法错误 | 返回 E2002 诊断，行号可跳转 |
 | 路径遍历保存 | 400，拒绝 `../evil` |
+| 求值 `xor1` a=1,b=0 | `y=1`，1 个 NAND |
+| 求值 `seven_seg` value=3 | `seg=79`（`0b1001111`），数码管画出“3” |
+| 求值 `counter1` | 返回“时序设计暂不支持组合求值”，不报 panic |
+| 物理端口 `xor1` | `a[0]→(1,1,2)`、`b[0]→(1,1,5)`、`y[0]→(78,1,2)` |
 
 `counter1` 的物理结果与 M4 验收板一致：同一份 DSL、同一套布线器、同样的
 223×4×17 / 2495 方块。
@@ -173,14 +211,20 @@ redforge-core：编译 → 位级展开 → NAND → 布局布线 → .schem
 ## 6. 已知限制
 
 - **单文件**：没有工程文件、文件树、多模块切换；顶层模块只能手动填名字。
-- **没有波形面板**：`physical::sim` 已在核心里，但前端还没接输入激励和时序图。
+- **没有逐拍波形**：组合求值已接入 I/O 面板，但时序设计的逐拍激励和波形图还没做。
+- **七段只是预览**：Studio 里的数码管是软件绘制；实体七段套件与点阵屏尚未实现。
 - **同步构建**：大板会一直占用一个 HTTP 连接；刷新页面不会取消后端构建。
 - **不是原生窗口**：浏览器标签页形态，离线可用，但需要浏览器。
 - **没有登录态**：只适合本机；暴露到局域网前必须补认证。
 
 ## 7. 下一步
 
-- **M5-b**：多文件工程、波形/输入激励面板、构建任务化（轮询或 SSE）、失败定位。
+- **M5-b**：多文件工程、时序设计的逐拍波形/时钟激励面板、构建任务化（轮询或 SSE）、
+  失败定位。
+- **实体七段套件**：把 7 段 × 多位做成可直接摆放的红石 `.schem`，用 harness 验收。
+- **P2 键盘**：现成作品多为地图/存档且多为保留权利，格式和授权都不适合直接复用；
+  先自行设计矩阵扫描键盘，或确认授权后再集成。
+- **P3 点阵屏**：独立项目，自带帧缓冲/显存，主电路只写 `addr/data/we`。
 - **M6**：MCP Server + AI 面板，让 AI 读写 `.rf`、拿结构化诊断、跑 harness 并
   自动修复。
 
