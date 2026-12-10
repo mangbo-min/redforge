@@ -10,6 +10,8 @@
 //!   redforge gui      [--port N] [--no-open]   打开图形工作台（本地 Web 面板）
 //!   redforge ast    <file.rf>                打印 AST（调试）
 
+mod engine;
+mod mcp;
 mod studio;
 
 use std::env;
@@ -20,7 +22,7 @@ use std::time::Instant;
 
 use redforge_core::diag::Diag;
 use redforge_core::ir::Direction;
-use redforge_core::physical::build::{build as build_physical, lower_to_nand};
+use redforge_core::physical::build::{build_report_with_strategy, lower_to_nand, LayoutStrategy};
 use redforge_core::project::{self, FileMap, ProjectFile};
 use redforge_core::{
     blast, export_litematic, export_sponge, ExportOptions, Layout, Level, MappedDesign, Netlist,
@@ -31,6 +33,7 @@ struct Cli {
     paths: Vec<String>,
     top: Option<String>,
     out: Option<String>,
+    layout: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -44,12 +47,16 @@ fn main() -> ExitCode {
     if args[0] == "gui" || args[0] == "studio" {
         return studio::run(&args[1..]);
     }
+    if args[0] == "mcp" {
+        return mcp::run(&args[1..]);
+    }
 
     let Cli {
         cmd,
         paths,
         top,
         out,
+        layout,
     } = parse_args(&args);
     if paths.is_empty() {
         usage();
@@ -68,7 +75,9 @@ fn main() -> ExitCode {
         "map" | "synth" => run_map(&files, top.as_deref()),
         "layout" | "place" => run_layout(&files, top.as_deref()),
         "export" => run_export(&files, top.as_deref(), out.as_deref()),
-        "physical" | "phys" => run_physical(&files, top.as_deref(), out.as_deref()),
+        "physical" | "phys" => {
+            run_physical(&files, top.as_deref(), out.as_deref(), layout.as_deref())
+        }
         other => {
             eprintln!("未知命令 `{}`", other);
             usage();
@@ -280,7 +289,12 @@ fn run_export(files: &[ProjectFile], top: Option<&str>, out: Option<&str>) -> bo
 /// 与 `export` 的区别：`export` 输出的是「标准单元占位方块」的结构示意，
 /// 这里输出的是**可以直接放进 Minecraft 运行**的真实红石电路（红石线、
 /// 中继器、红石火把、拉杆、红石灯）。时序设计会被降级成 NAND 主从 DFF。
-fn run_physical(files: &[ProjectFile], top: Option<&str>, out: Option<&str>) -> bool {
+fn run_physical(
+    files: &[ProjectFile],
+    top: Option<&str>,
+    out: Option<&str>,
+    layout: Option<&str>,
+) -> bool {
     let (_, net, mut bag, map) = project::compile(files, top);
     print_diags(&map, &bag.items);
     if bag.has_errors() {
@@ -300,21 +314,27 @@ fn run_physical(files: &[ProjectFile], top: Option<&str>, out: Option<&str>) -> 
         }
     };
 
+    let strategy = layout.map(LayoutStrategy::parse).unwrap_or_default();
+
     println!(
-        "[physical] {} 位级门 → {} NAND{}，开始自动布局布线（大板可能需要 1–3 分钟，请稍候）…",
+        "[physical] {} 位级门 → {} NAND{}，布局策略 {}，开始自动布局布线（大板可能需要数分钟，请稍候）…",
         design.gate_count(),
         nand.gates.len(),
         if nand.sequential {
             "（含时序反馈）"
         } else {
             ""
-        }
+        },
+        strategy.name()
     );
     let route_start = Instant::now();
-    let built = match build_physical(&design) {
+    let built = match build_report_with_strategy(&design, strategy) {
         Ok(b) => b,
-        Err(e) => {
-            eprintln!("物理构建失败: {e}");
+        Err(failure) => {
+            eprintln!("物理构建失败: {}", failure.error);
+            for attempt in &failure.attempts {
+                eprintln!("  - {}: {}", attempt.layout_name(), attempt.error);
+            }
             return false;
         }
     };
@@ -625,10 +645,16 @@ fn parse_args(args: &[String]) -> Cli {
     let mut paths = Vec::new();
     let mut top = None;
     let mut out = None;
+    let mut layout = None;
     let mut i = 0;
     while i < rest.len() {
         if rest[i] == "--top" && i + 1 < rest.len() {
             top = Some(rest[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if rest[i] == "--layout" && i + 1 < rest.len() {
+            layout = Some(rest[i + 1].clone());
             i += 2;
             continue;
         }
@@ -647,6 +673,7 @@ fn parse_args(args: &[String]) -> Cli {
         paths,
         top,
         out,
+        layout,
     }
 }
 
@@ -660,8 +687,9 @@ fn usage() {
          \x20 redforge map    <file.rf... | dir> [--top NAME]\n\
          \x20 redforge layout <file.rf... | dir> [--top NAME]\n\
          \x20 redforge export <file.rf... | dir> [--top NAME] [-o OUT.(litematic|schem)]\n\
-         \x20 redforge physical <file.rf... | dir> [--top NAME] [-o OUT.schem]  真实红石电路\n\
+         \x20 redforge physical <file.rf... | dir> [--top NAME] [-o OUT.schem] [--layout auto|layered|linear]\n\
          \x20 redforge gui      [--port N] [--no-open] [--dir DIR]   图形工作台\n\
+         \x20 redforge mcp      [--dir DIR]                         MCP Server（stdio）\n\
          \x20 redforge ast    <file.rf... | dir>\n\
          \n\
          多文件: 传入多个文件或一个目录，模块会合并成一个工程；用 --top 选择顶层模块。\n\

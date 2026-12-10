@@ -252,7 +252,20 @@ Studio 左侧「工程文件」会列出所有 `.rf`，可以同时打开多个�
 redforge physical examples/xor1.rf -o xor1.schem
 ```
 
-## 12. 小练习
+## 12. 让 AI 一起写（MCP）
+
+RedForge 自带一个 MCP Server。配好之后，AI 客户端可以直接调用编译器，而不是
+“猜”代码能不能过：
+
+```powershell
+redforge mcp --dir .
+```
+
+在客户端的 MCP 配置里把它加成 `redforge`，AI 就能用 `redforge_check` 读诊断、
+用 `redforge_eval` / `redforge_wave` 验证、用 `redforge_physical` 导出。
+完整配置和工具列表见 [MCP 使用指南](mcp.md)。
+
+## 13. 小练习
 
 1. 把第 2 节的 `and` 改成 `or`，观察输出变化。
 2. 用真值表生成器做一个“三输入多数表决”电路（三个里至少两个为 1 才输出 1）。

@@ -1,0 +1,133 @@
+# RedForge MCP Server
+
+`redforge mcp` 是一个本地 MCP（Model Context Protocol）服务器。它把 RedForge 的
+编译、求值、逐拍波形、物理构建、文件读写和 harness 调用暴露给 AI 客户端，
+让 AI 可以在同一套 DSL 和编译器上写代码、读诊断、验证并导出真实红石电路。
+
+服务只通过 **stdio** 通信，不监听网络端口；日志写 stderr，stdout 只写 JSON-RPC 消息。
+
+## 启动
+
+```powershell
+redforge mcp --dir C:\path\to\your\project
+```
+
+`--dir` 是工程根目录，默认当前目录。文件工具只能读写这个目录内的文件。
+
+### Claude Code / 通用 MCP 客户端
+
+把下面这段加到客户端的 MCP 配置里（`command` 建议写绝对路径）：
+
+```json
+{
+  "mcpServers": {
+    "redforge": {
+      "command": "C:/path/to/redforge.exe",
+      "args": ["mcp", "--dir", "C:/path/to/your/project"],
+      "env": {
+        "REDFORGE_HARNESS_DIR": "C:/path/to/redstone-harness"
+      }
+    }
+  }
+}
+```
+
+不配置 `REDFORGE_HARNESS_DIR` 时，其余工具照常工作，只有 `redforge_harness`
+会返回“未设置”的提示。
+
+## 工具
+
+| 工具 | 作用 |
+| --- | --- |
+| `redforge_check` | 编译单文件或多文件工程，返回诊断、模块表、端口与统计 |
+| `redforge_eval` | 组合逻辑求值，返回每个输出端口的值与二进制位 |
+| `redforge_wave` | 逐拍功能仿真，时钟自动翻转，返回每拍输入/输出 |
+| `redforge_physical` | 真实布局布线；可导出 `.schem`，失败时返回结构化定位 |
+| `redforge_list_examples` | 列出工程 `examples/` 下的 `.rf` |
+| `redforge_read_file` | 读取工程内 `.rf` |
+| `redforge_write_file` | 写入工程内 `.rf`（自动建目录） |
+| `redforge_docs` | 读取内置文档：`beginner` / `readme` / `m5b` / `physical` |
+| `redforge_harness` | 调用 `redstone-harness` 的 Node 验收脚本 |
+
+工程参数有两种写法，任选其一：
+
+```json
+{ "source": "module m(input a, output y) { assign y = ~a; }", "top": "m" }
+```
+
+```json
+{
+  "files": [
+    { "name": "half_adder.rf", "source": "..." },
+    { "name": "top.rf", "source": "..." }
+  ],
+  "top": "ripple_add2"
+}
+```
+
+`redforge_physical` 额外支持：
+
+- `save`：是否写出 `.schem`，默认 `false`；
+- `out`：相对工程根目录的 `.schem` 路径，默认 `redforge-out/<模块名>.schem`；
+- `layout`：`auto` / `layered` / `linear`。
+
+失败时返回示例：
+
+```json
+{
+  "ok": false,
+  "error": "物理构建失败：网络 `g7` 从 (3, 4) 到 (80, 6) 布线失败",
+  "failure": {
+    "kind": "route_failed",
+    "net": "g7",
+    "from": [3, 4],
+    "to": [80, 6],
+    "hint": "换一种布局策略重跑；仍失败时拆分模块。",
+    "attempts": [
+      { "index": 1, "layout": "线性 · 每行 8 门 · 间距 16×11", "message": "..." }
+    ]
+  }
+}
+```
+
+## AI 工作流
+
+推荐让 AI 按这个顺序走：
+
+1. `redforge_docs` 读 `beginner`，确认运算符和语法；
+2. `redforge_write_file` 写 `.rf`；
+3. `redforge_check` 编译，按 `diags` 里的 `file/line/col` 修；
+4. 组合逻辑用 `redforge_eval` 验证真值；时序逻辑用 `redforge_wave`；
+5. `redforge_physical` 构建并导出，读 `ports` 写进接线说明；
+6. 构建失败时读 `failure.net/from/to` 和 `attempts`，换 `layout` 重试；
+7. 需要原版验收时用 `redforge_harness`（先手动启动 MCHPRS 或官方服务端）。
+
+一个最小的端到端示例：
+
+```text
+redforge_check   { source: "module m(...) { ... }" }
+redforge_eval    { source: "...", inputs: { a: 1, b: 0 } }
+redforge_physical{ source: "...", save: true, layout: "auto" }
+```
+
+## 手工冒烟测试
+
+MCP 是行分隔的 JSON-RPC，可以直接用管道测试：
+
+```powershell
+@'
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"redforge_check","arguments":{"source":"module m(input a, output y) { assign y = ~a; }"}}}
+'@ | redforge mcp --dir .
+```
+
+## 边界
+
+- 只支持 stdio，不提供 HTTP/SSE 传输；
+- 文件读写限制在工程根目录内，只接受 `.rf`；`.schem` 只能写到工程内；
+- `redforge_harness` 只调用固定的 `node vanilla/run_vanilla_spec.js`，不执行任意命令；
+- harness 需要外部已启动的 MCHPRS / 官方 1.20.4 服务端，MCP 不负责启停游戏；
+- MCP 不包含大模型本身，AI 能力由客户端提供。
+
+相关决策见 [ADR-0008](adr/0008-mcp-server.md)。

@@ -5,17 +5,18 @@
 
 红石专用 DSL 的一站式开发工具。目标是把逻辑代码直接编译为可在 Minecraft 中使用的红石电路结构。
 
-> 当前状态：**M5-a 图形工作台（可用，开发中）**。在 M4 时序逻辑的基础上，
-> `redforge gui` 现在会启动一个只服务本机的图形面板：代码编辑器、诊断跳转、
-> 统计、真实物理布局预览，一条命令就能把 DSL 编译并导出 `.schem`。
+> 当前状态：**M6 MCP Server（可用，开发中）**。在 M5 工作台、多文件工程、
+> 可视化积木与逐拍波形的基础上，`redforge mcp` 现在把编译、求值、波形、物理构建、
+> 文件读写和 harness 暴露为 MCP 工具，AI 客户端可以直接写 DSL、读诊断、验证并导出。
 >
-> M4 验收仍以官方 1.20.4 为准：`register1`（异步复位寄存器）**3/3**、
+> 真实红石验收仍以官方 1.20.4 为准：`register1`（异步复位寄存器）**3/3**、
 > `counter1`（同步复位翻转计数器）**2/2**、`dff_simple`（无复位 DFF）**2/2**；
-> `reset_rails` 诊断板 MCHPRS 8/8。
+> `reset_rails` 诊断板 MCHPRS 8/8；实体七段套件在 MCHPRS 与官方 1.20.4 上均
+> **18/18** 通过。
 >
 > 边界：异步复位 + 自反馈的复位轨在贪心 A* 下可能布出短路，2 位计数器在现有线性
-> 布局下布不通；这些是真实布线边界，已写入技术报告。图形工作台目前是本地 Web
-> 面板，不是原生窗口；MCP / AI 面板排在 M6。
+> 布局下布不通；完整 0–9 七段译码器仍受 A* 规模限制。这些是真实布线边界，已写入
+> 技术报告。MCP 只提供工具和结构化诊断，模型能力由客户端提供。
 
 ## 目录结构
 
@@ -38,10 +39,15 @@ redforge/
 │   │   ├── src/physical/adder.rs  9 门全加器验收电路
 │   │   ├── src/physical/build.rs  DSL → NAND → 自动布局布线（含 DFF 降级）
 │   │   ├── src/physical/sim.rs    逐 tick 网表仿真
+│   │   ├── src/project.rs         多文件拼接与行号映射
+│   │   ├── src/flatten.rs         模块实例递归展开
+│   │   ├── src/sim.rs             功能级逐拍仿真 / 波形
 │   │   ├── src/nbt.rs             自研 NBT 读写
 │   │   └── src/export.rs          `.litematic` / `.schem` 导出
-│   └── cli/            命令行入口 `redforge`（含 `physical` 与 `gui`）
+│   └── cli/            命令行入口 `redforge`（含 `physical`、`gui` 与 `mcp`）
 │       ├── src/studio.rs  本地图形工作台 HTTP 服务
+│       ├── src/engine.rs  Studio 与 MCP 共用的分析引擎
+│       ├── src/mcp.rs     MCP Server（stdio JSON-RPC）
 │       └── assets/        内嵌的编辑器页面（HTML/CSS/JS，无外部 CDN）
 ├── examples/           可运行的 DSL 示例
 │   ├── adder8.rf       8 位行波进位加法器（组合）
@@ -200,7 +206,12 @@ M4 把物理后端扩展到**时序电路**：
 ```powershell
 redforge physical examples/register1.rf -o register1.schem
 redforge physical examples/counter1.rf  -o counter1.schem
+# 指定布局策略（默认 auto 会依次尝试分层/线性）
+redforge physical examples/seven_seg_kit.rf -o kit.schem --layout layered
 ```
+
+构建失败时 CLI 会列出每种布局的尝试与失败网络/坐标；`--layout auto|layered|linear`
+与 Studio 顶部下拉、MCP 的 `layout` 参数是同一套策略。
 
 已知边界（详见技术报告 §7）：异步复位 + 自反馈的复位轨可能被贪心 A* 布出短路，
 因此计数器用同步复位验收；2 位计数器在现有线性布局下布不通。最终裁决仍是官方
@@ -303,6 +314,46 @@ cell full_adder f0(.a(a[0]), .b(b[0]), .cin(cin), .sum(sum[0]), .cout(c0));
 Studio 的「工程文件」树、多标签编辑、诊断文件跳转和「另存为任意相对路径」都基于
 同一套 `project` API。工程根目录可以用 `redforge gui --dir DIR` 指定。
 
+## MCP Server 与 AI 集成（M6）
+
+`redforge mcp` 在 stdio 上启动 MCP Server，不监听端口。它复用与 Studio 相同的
+`engine`，所以 AI 看到的诊断、统计和物理结果与人类一致。
+
+```powershell
+redforge mcp --dir C:\path\to\project
+```
+
+客户端配置：
+
+```json
+{
+  "mcpServers": {
+    "redforge": {
+      "command": "C:/path/to/redforge.exe",
+      "args": ["mcp", "--dir", "C:/path/to/project"],
+      "env": { "REDFORGE_HARNESS_DIR": "C:/path/to/redstone-harness" }
+    }
+  }
+}
+```
+
+工具：
+
+| 工具 | 作用 |
+| --- | --- |
+| `redforge_check` | 编译并返回诊断、模块表、端口、统计 |
+| `redforge_eval` | 组合逻辑求值（端口 → 值/二进制位） |
+| `redforge_wave` | 逐拍功能仿真，时钟自动翻转 |
+| `redforge_physical` | 真实布局布线；可保存 `.schem`，失败带结构化定位 |
+| `redforge_read_file` / `redforge_write_file` | 读写工程内 `.rf` |
+| `redforge_list_examples` | 列出 `examples/` |
+| `redforge_docs` | 读内置入门指南 / README / 技术报告 |
+| `redforge_harness` | 调 `redstone-harness` 的 Node 验收脚本 |
+
+AI 的推荐流程是：读文档 → 写 `.rf` → `check` 读诊断修复 → `eval` / `wave` 验证
+→ `physical` 导出；构建失败时根据 `failure.net/from/to` 和 `attempts` 换布局重试。
+完整说明见 [MCP 使用指南](docs/mcp.md)。
+
 ## 结构可视化导出（M3-a，保留）
 
 `redforge export` 当前输出的是**结构可视化**文件，用来看布局、层数、密度和拓扑，
@@ -348,6 +399,9 @@ Studio 的「工程文件」树、多标签编辑、诊断文件跳转和「另�
 | 时序单元（DFF / 时钟 / 复位）的真实红石布线 | ✅（M4，见技术报告边界） |
 | 逐 tick 网表仿真 | ✅（M4） |
 | `cell` 模块实例化（多文件层次） | ✅（M5-b，递归展开） |
+| 多文件工程与文件级诊断 | ✅（M5-b） |
+| Studio 工程树 / 积木编辑器 / 波形 / 构建失败定位 | ✅（M5-b） |
+| MCP Server（stdio）与 AI 工具集 | ✅（M6） |
 | `cell` 标准单元实例化 | ⏳ 后续 |
 | `for` 循环 / 函数调用 | ⏳ 后续 |
 | 多模块层次化实例化 | ✅（M5-b） |
@@ -409,8 +463,8 @@ node vanilla\features.js
 - [x] 逐拍波形：每个输入的逐拍激励、自动时钟翻转、输入/输出波形画布
 - [x] M5-b 工作台增强：物理构建失败定位（网络/坐标/门）、布局策略切换与一键重跑
 - [ ] 大译码器物理论证：把 155 门级七段译码器压进可接受的板面，或做分块拼接
-- [ ] M6 MCP Server + AI 集成：把编译、映射、布局、验证、导出、harness
-      暴露为 MCP 工具，让 AI 能写 DSL、读诊断、跑原版验收并自动修复
+- [x] M6 MCP Server + AI 集成：编译、映射、布局、验证、导出、harness 已暴露为
+      MCP 工具，AI 可以写 DSL、读诊断、跑原版验收并自动修复
 
 ## 设计文档
 
@@ -422,9 +476,12 @@ node vanilla\features.js
 - [v0.2.0-m4 发布说明](docs/announcement-v0.2.0-m4.md)
 - [M5-a 图形工作台技术报告](docs/technical-report-m5a.md)
 - [M5-b 多文件工程技术报告](docs/technical-report-m5b.md)
+- [M6 MCP Server 技术报告](docs/technical-report-m6.md)
+- [MCP 使用指南](docs/mcp.md)
 - [v0.2.0-m5a 发布说明](docs/announcement-v0.2.0-m5a.md)
 - [DSL 入门指南](docs/dsl-beginner-guide.md)
 - [ADR-0007 本地 Web 工作台](docs/adr/0007-local-web-studio.md)
+- [ADR-0008 MCP Server](docs/adr/0008-mcp-server.md)
 - [架构决策记录](docs/adr/)
 - 完整方案书见桌面 `红石专用代码编辑器开发方案书_v1.0.docx`
 
