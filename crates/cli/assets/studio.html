@@ -18,6 +18,11 @@
     <div class="top-actions">
       <span id="status" class="status idle">就绪</span>
       <button id="btn-compile" class="primary" title="Ctrl+Enter">编译 <kbd>Ctrl↵</kbd></button>
+      <select id="physical-layout" class="layout-select" title="物理构建的布局策略">
+        <option value="auto">自动布局</option>
+        <option value="layered">分层布局</option>
+        <option value="linear">线性布局</option>
+      </select>
       <button id="btn-physical" title="真实布局布线并导出 .schem">物理构建</button>
       <button id="btn-blocks" title="用积木拼电路并生成代码">积木</button>
     </div>
@@ -92,6 +97,23 @@
       </nav>
 
       <div id="tab-diag" class="tab-panel active">
+        <section id="build-failure" class="build-failure" hidden>
+          <div class="failure-head">
+            <div>
+              <strong>物理构建失败</strong>
+              <span id="failure-kind" class="failure-kind"></span>
+            </div>
+            <button id="btn-retry-physical" class="small">重跑</button>
+          </div>
+          <p id="failure-message" class="failure-message"></p>
+          <dl id="failure-detail" class="failure-detail"></dl>
+          <details id="failure-attempts-wrap" class="failure-attempts-wrap">
+            <summary>全部布局尝试（<span id="failure-attempt-count">0</span>）</summary>
+            <ol id="failure-attempts" class="failure-attempts"></ol>
+          </details>
+          <p id="failure-hint" class="failure-hint"></p>
+          <p class="failure-retry-note">在上方「布局」下拉里换一种策略，再点「重跑」。</p>
+        </section>
         <ul id="diagnostics" class="diags">
           <li class="empty">还没有编译。</li>
         </ul>

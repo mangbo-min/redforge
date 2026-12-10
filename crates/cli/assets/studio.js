@@ -6,6 +6,16 @@ const els = {
   status: $('status'),
   compile: $('btn-compile'),
   physical: $('btn-physical'),
+  physicalLayout: $('physical-layout'),
+  buildFailure: $('build-failure'),
+  failureKind: $('failure-kind'),
+  failureMessage: $('failure-message'),
+  failureDetail: $('failure-detail'),
+  failureAttemptsWrap: $('failure-attempts-wrap'),
+  failureAttemptCount: $('failure-attempt-count'),
+  failureAttempts: $('failure-attempts'),
+  failureHint: $('failure-hint'),
+  retryPhysical: $('btn-retry-physical'),
   save: $('btn-save'),
   saveName: $('save-name'),
   topName: $('top-name'),
@@ -508,6 +518,7 @@ function projectPayload() {
 
 async function compile() {
   if (state.busy) return
+  clearBuildFailure()
   setBusy(true, '编译中…')
   const started = performance.now()
   let autoEval = false
@@ -535,17 +546,67 @@ async function compile() {
   if (autoEval) evalIo()
 }
 
+const FAILURE_LABELS = {
+  route_failed: '布线失败',
+  sequential_unsupported: '时序不支持',
+  bad_arity: '位级展开异常',
+  display_needs_seven_outputs: '七段夹具不匹配',
+  too_large: '超出板面',
+  no_design: '没有可布线设计',
+}
+
+function layoutLabel(value) {
+  return { auto: '自动', layered: '分层', linear: '线性' }[value] || value || '自动'
+}
+
+function clearBuildFailure() {
+  if (els.buildFailure) els.buildFailure.hidden = true
+}
+
+function renderBuildFailure(failure, fallback) {
+  if (!failure) {
+    clearBuildFailure()
+    return
+  }
+  els.buildFailure.hidden = false
+  els.failureKind.textContent = FAILURE_LABELS[failure.kind] || failure.kind || '构建失败'
+  els.failureMessage.textContent = failure.message || fallback || '物理构建失败'
+  const detail = []
+  if (failure.net) detail.push(['网络', `<code>${escapeHtml(failure.net)}</code>`])
+  if (Array.isArray(failure.from)) detail.push(['起点', `(${failure.from.join(', ')})`])
+  if (Array.isArray(failure.to)) detail.push(['终点', `(${failure.to.join(', ')})`])
+  if (failure.gate) detail.push(['门', `<code>${escapeHtml(failure.gate)}</code>`])
+  if (failure.op) detail.push(['运算', escapeHtml(failure.op)])
+  if (failure.expected != null) detail.push(['期望输入', String(failure.expected)])
+  if (failure.actual != null) detail.push(['实际输入', String(failure.actual)])
+  els.failureDetail.innerHTML = detail.map(([key, value]) => `<dt>${key}</dt><dd>${value}</dd>`).join('')
+  els.failureDetail.hidden = detail.length === 0
+  const attempts = Array.isArray(failure.attempts) ? failure.attempts : []
+  els.failureAttemptsWrap.hidden = attempts.length === 0
+  els.failureAttemptCount.textContent = String(attempts.length)
+  els.failureAttempts.innerHTML = attempts
+    .map((attempt) => `<li><span class="failure-attempt-layout">${escapeHtml(attempt.layout || `尝试 ${attempt.index}`)}</span><span class="failure-attempt-message">${escapeHtml(attempt.message || '')}</span></li>`)
+    .join('')
+  els.failureHint.textContent = failure.hint || ''
+  els.failureHint.hidden = !failure.hint
+  switchTab('diag')
+}
+
 async function physical() {
   if (state.busy) return
+  clearBuildFailure()
   setBusy(true, '物理构建中…（可能需要数分钟）')
   try {
-    const result = await api('/api/physical', { ...projectPayload(), save: true })
+    const layout = els.physicalLayout ? els.physicalLayout.value : 'auto'
+    const payload = { ...projectPayload(), save: true }
+    if (layout && layout !== 'auto') payload.layout = layout
+    const result = await api('/api/physical', payload)
     renderDiagnostics(result.diags || [])
     renderStats(result.stats, result.physical)
     state.lastStats = result.stats
     if (!result.ok) {
       setStatus('err', '物理构建失败')
-      switchTab('diag')
+      renderBuildFailure(result.failure, result.error)
       toast(result.error || '物理构建失败')
       return
     }
@@ -707,6 +768,7 @@ function renderStats(stats, physicalInfo) {
     rows.push(['NAND 单元', String(physical.nandCells)])
     rows.push(['物理端口', `${physical.inputs} 入 / ${physical.outputs} 出`])
     rows.push(['构建用时', `${physical.buildMs} ms`])
+    if (physical.layout) rows.push(['布局策略', layoutLabel(physical.layout)])
     if (physical.saved) rows.push(['导出文件', `<code>${escapeHtml(physical.saved)}</code>`])
   }
   els.stats.innerHTML = rows
@@ -1872,6 +1934,7 @@ function bind() {
 
   els.compile.addEventListener('click', compile)
   els.physical.addEventListener('click', physical)
+  els.retryPhysical.addEventListener('click', physical)
   els.save.addEventListener('click', () => save(false))
   els.saveAs.addEventListener('click', () => save(true))
   els.refresh.addEventListener('click', () => {

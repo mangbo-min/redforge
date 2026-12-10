@@ -96,6 +96,19 @@ pub enum BuildError {
     TooLarge,
 }
 
+impl BuildError {
+    /// 稳定的错误分类，供 CLI / Studio 做结构化展示。
+    pub fn kind(&self) -> &'static str {
+        match self {
+            BuildError::SequentialUnsupported { .. } => "sequential_unsupported",
+            BuildError::BadArity { .. } => "bad_arity",
+            BuildError::RouteFailed { .. } => "route_failed",
+            BuildError::DisplayNeedsSevenOutputs { .. } => "display_needs_seven_outputs",
+            BuildError::TooLarge => "too_large",
+        }
+    }
+}
+
 impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -608,6 +621,78 @@ struct BuildConfig {
     per_row: u32,
 }
 
+/// 物理布线的布局策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LayoutStrategy {
+    /// 依次尝试分层与线性布局，直到有一种布通（默认）。
+    #[default]
+    Auto,
+    /// 只尝试按逻辑层分列的布局。
+    Layered,
+    /// 只尝试线性 / 折叠布局。
+    Linear,
+}
+
+impl LayoutStrategy {
+    pub const fn name(self) -> &'static str {
+        match self {
+            LayoutStrategy::Auto => "auto",
+            LayoutStrategy::Layered => "layered",
+            LayoutStrategy::Linear => "linear",
+        }
+    }
+
+    /// 解析 Studio / CLI 传来的策略名；未知值回退到自动。
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "layered" | "layer" => LayoutStrategy::Layered,
+            "linear" | "folded" => LayoutStrategy::Linear,
+            _ => LayoutStrategy::Auto,
+        }
+    }
+}
+
+/// 一次布局尝试失败时留下的记录。
+#[derive(Debug, Clone)]
+pub struct BuildAttempt {
+    pub pitch_x: u32,
+    pub pitch_z: u32,
+    pub linear: bool,
+    pub per_row: u32,
+    pub error: BuildError,
+}
+
+impl BuildAttempt {
+    /// 给人看的布局描述，例如 `线性 · 每行 8 门 · 16×11`。
+    pub fn layout_name(&self) -> String {
+        let family = if self.linear { "线性" } else { "分层" };
+        let wrap = if self.per_row == 0 {
+            "不折行".to_string()
+        } else {
+            format!("每行 {} 门", self.per_row)
+        };
+        format!("{family} · {wrap} · 间距 {}×{}", self.pitch_x, self.pitch_z)
+    }
+}
+
+/// 所有布局尝试都失败时的完整报告。
+#[derive(Debug, Clone)]
+pub struct BuildFailure {
+    /// 最终（最后一次）失败原因。
+    pub error: BuildError,
+    /// 每种布局的失败记录；降级到 NAND 阶段就失败时为空。
+    pub attempts: Vec<BuildAttempt>,
+}
+
+impl BuildFailure {
+    fn from_error(error: BuildError) -> Self {
+        BuildFailure {
+            error,
+            attempts: Vec::new(),
+        }
+    }
+}
+
 /// 从位级网表生成完整电路。失败时自动换更宽的布线通道重试。
 ///
 /// 输出名为 `seg` 且正好 7 位的设计会自动使用七段显示夹具；其他设计
@@ -615,6 +700,20 @@ struct BuildConfig {
 pub fn build(design: &BitDesign) -> Result<Built, BuildError> {
     let net = lower_to_nand(design)?;
     build_net(&net)
+}
+
+/// 与 [`build`] 相同，但失败时返回每一次布局尝试的记录。
+pub fn build_report(design: &BitDesign) -> Result<Built, BuildFailure> {
+    build_report_with_strategy(design, LayoutStrategy::Auto)
+}
+
+/// 按指定布局策略构建，失败时返回每一次尝试的记录。
+pub fn build_report_with_strategy(
+    design: &BitDesign,
+    strategy: LayoutStrategy,
+) -> Result<Built, BuildFailure> {
+    let net = lower_to_nand(design).map_err(BuildFailure::from_error)?;
+    build_net_report_with_strategy(&net, detect_output_style(&net), strategy)
 }
 
 /// 自动选择输出夹具时，七段布局允许的最大 NAND 门数。
@@ -650,11 +749,50 @@ pub fn build_net(net: &NandNetlist) -> Result<Built, BuildError> {
 
 /// 显式指定输出夹具的构建入口。
 pub fn build_net_with_style(net: &NandNetlist, style: OutputStyle) -> Result<Built, BuildError> {
+    build_net_report_with_strategy(net, style, LayoutStrategy::Auto)
+        .map_err(|failure| failure.error)
+}
+
+/// 自动选择布局策略，失败时返回每一种布局的尝试记录。
+pub fn build_net_report(net: &NandNetlist, style: OutputStyle) -> Result<Built, BuildFailure> {
+    build_net_report_with_strategy(net, style, LayoutStrategy::Auto)
+}
+
+/// 按指定策略逐种尝试布局，并收集所有失败记录。
+pub fn build_net_report_with_strategy(
+    net: &NandNetlist,
+    style: OutputStyle,
+    strategy: LayoutStrategy,
+) -> Result<Built, BuildFailure> {
     if style == OutputStyle::SevenSegment && net.outputs.len() != 7 {
-        return Err(BuildError::DisplayNeedsSevenOutputs {
-            actual: net.outputs.len(),
-        });
+        return Err(BuildFailure::from_error(
+            BuildError::DisplayNeedsSevenOutputs {
+                actual: net.outputs.len(),
+            },
+        ));
     }
+    let mut attempts = Vec::new();
+    for config in configs_for(net, strategy) {
+        match build_with_config(net, config, style) {
+            Ok(built) => return Ok(built),
+            Err(error) => attempts.push(BuildAttempt {
+                pitch_x: config.pitch_x,
+                pitch_z: config.pitch_z,
+                linear: config.linear,
+                per_row: config.per_row,
+                error,
+            }),
+        }
+    }
+    let error = attempts
+        .last()
+        .map(|attempt| attempt.error.clone())
+        .unwrap_or(BuildError::TooLarge);
+    Err(BuildFailure { error, attempts })
+}
+
+/// 组合逻辑先试分层再试线性；时序网表没有拓扑层，只能线性。
+fn configs_for(net: &NandNetlist, strategy: LayoutStrategy) -> Vec<BuildConfig> {
     let combinational = [
         BuildConfig {
             pitch_x: 16,
@@ -779,20 +917,26 @@ pub fn build_net_with_style(net: &NandNetlist, style: OutputStyle) -> Result<Bui
             per_row: 6,
         },
     ];
-    let configs: &[BuildConfig] = if net.sequential {
+    let base: &[BuildConfig] = if net.sequential {
         &sequential
     } else {
         &combinational
     };
-
-    let mut last = None;
-    for config in configs {
-        match build_with_config(net, *config, style) {
-            Ok(built) => return Ok(built),
-            Err(err) => last = Some(err),
-        }
+    let filtered: Vec<BuildConfig> = base
+        .iter()
+        .copied()
+        .filter(|cfg| match strategy {
+            LayoutStrategy::Auto => true,
+            LayoutStrategy::Layered => !cfg.linear,
+            LayoutStrategy::Linear => cfg.linear,
+        })
+        .collect();
+    // 时序网表只有线性配置；显式要求分层时退回全部，避免空集合。
+    if filtered.is_empty() {
+        base.to_vec()
+    } else {
+        filtered
     }
-    Err(last.unwrap_or(BuildError::TooLarge))
 }
 
 fn build_with_config(
@@ -1537,5 +1681,50 @@ mod tests {
             build_net_with_style(&net, OutputStyle::SevenSegment),
             Err(BuildError::DisplayNeedsSevenOutputs { actual: 4 })
         ));
+    }
+
+    #[test]
+    fn layout_strategy_filters_the_config_list() {
+        let design = design_of("module m(input a, input b, output y) { assign y = a & b; }");
+        let net = lower_to_nand(&design).expect("lower");
+
+        let auto = configs_for(&net, LayoutStrategy::Auto);
+        assert!(auto.iter().any(|cfg| !cfg.linear));
+        assert!(auto.iter().any(|cfg| cfg.linear));
+
+        let layered = configs_for(&net, LayoutStrategy::Layered);
+        assert!(!layered.is_empty());
+        assert!(layered.iter().all(|cfg| !cfg.linear));
+
+        let linear = configs_for(&net, LayoutStrategy::Linear);
+        assert!(!linear.is_empty());
+        assert!(linear.iter().all(|cfg| cfg.linear));
+
+        assert_eq!(LayoutStrategy::parse("LAYERED"), LayoutStrategy::Layered);
+        assert_eq!(LayoutStrategy::parse("folded"), LayoutStrategy::Linear);
+        assert_eq!(LayoutStrategy::parse("anything"), LayoutStrategy::Auto);
+    }
+
+    #[test]
+    fn build_report_carries_a_structured_failure() {
+        let design = design_of("module m(input a, output [3:0] y) { assign y = {a, a, a, a}; }");
+        let net = lower_to_nand(&design).expect("lower");
+        let failure =
+            build_net_report_with_strategy(&net, OutputStyle::SevenSegment, LayoutStrategy::Auto)
+                .expect_err("four outputs cannot use the seven-segment fixture");
+        assert!(failure.attempts.is_empty());
+        assert_eq!(failure.error.kind(), "display_needs_seven_outputs");
+    }
+
+    #[test]
+    fn attempt_layout_name_is_readable() {
+        let attempt = BuildAttempt {
+            pitch_x: 16,
+            pitch_z: 11,
+            linear: true,
+            per_row: 8,
+            error: BuildError::TooLarge,
+        };
+        assert_eq!(attempt.layout_name(), "线性 · 每行 8 门 · 间距 16×11");
     }
 }

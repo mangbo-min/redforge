@@ -26,7 +26,10 @@ use redforge_core::ast::Module;
 use redforge_core::bitblast::BitDesign;
 use redforge_core::diag::{Diag, DiagBag, Level};
 use redforge_core::ir::{Direction, Netlist};
-use redforge_core::physical::build::{build as build_physical, lower_to_nand, Built, NandNetlist};
+use redforge_core::physical::build::{
+    build_report_with_strategy, lower_to_nand, BuildAttempt, BuildError, BuildFailure, Built,
+    LayoutStrategy, NandNetlist,
+};
 use redforge_core::physical::PhysicalBlock;
 use redforge_core::project::{self, FileMap, ProjectFile};
 use redforge_core::{blast, sim, ExportOptions};
@@ -299,6 +302,9 @@ struct PhysicalRequest {
     top: Option<String>,
     #[serde(default = "default_true")]
     save: bool,
+    /// `auto` / `layered` / `linear`；缺省自动。
+    #[serde(default)]
+    layout: Option<String>,
 }
 
 impl PhysicalRequest {
@@ -543,19 +549,31 @@ fn physical_response(request: &Request, root: &Path) -> Response {
                 "diags": diags,
                 "stats": stats,
                 "error": "位级展开没有产生可布线的设计",
+                "failure": {
+                    "kind": "no_design",
+                    "message": "位级展开没有产生可布线的设计",
+                    "hint": "检查顶层模块与端口；时序设计需要先完成位级展开。",
+                    "attempts": [],
+                },
             }),
         );
     };
+    let strategy = body
+        .layout
+        .as_deref()
+        .map(LayoutStrategy::parse)
+        .unwrap_or_default();
 
     let build_started = Instant::now();
-    match build_physical(design) {
-        Err(e) => json_response(
+    match build_report_with_strategy(design, strategy) {
+        Err(failure) => json_response(
             200,
             &json!({
                 "ok": false,
                 "diags": diags,
                 "stats": stats,
-                "error": format!("物理构建失败：{e}"),
+                "error": format!("物理构建失败：{}", failure.error),
+                "failure": build_failure_json(&failure),
             }),
         ),
         Ok(built) => {
@@ -583,6 +601,7 @@ fn physical_response(request: &Request, root: &Path) -> Response {
                         "outputs": built.outputs.len(),
                         "saved": saved,
                         "saveError": save_error,
+                        "layout": strategy.name(),
                         "buildMs": build_started.elapsed().as_millis(),
                         "elapsedMs": started.elapsed().as_millis(),
                     },
@@ -591,6 +610,75 @@ fn physical_response(request: &Request, root: &Path) -> Response {
                 }),
             )
         }
+    }
+}
+
+/// 把一次物理构建失败展开成前端可读的结构。
+fn build_failure_json(failure: &BuildFailure) -> Value {
+    let mut value = json!({
+        "kind": failure.error.kind(),
+        "message": failure.error.to_string(),
+        "hint": build_failure_hint(&failure.error),
+        "attempts": failure
+            .attempts
+            .iter()
+            .enumerate()
+            .map(|(index, attempt)| attempt_json(index, attempt))
+            .collect::<Vec<_>>(),
+    });
+    let Some(map) = value.as_object_mut() else {
+        return value;
+    };
+    match &failure.error {
+        BuildError::RouteFailed { from, to, net } => {
+            map.insert("net".into(), json!(net));
+            map.insert("from".into(), json!([from.0, from.1]));
+            map.insert("to".into(), json!([to.0, to.1]));
+        }
+        BuildError::SequentialUnsupported { gate } => {
+            map.insert("gate".into(), json!(gate));
+        }
+        BuildError::BadArity {
+            gate,
+            op,
+            expected,
+            actual,
+        } => {
+            map.insert("gate".into(), json!(gate));
+            map.insert("op".into(), json!(op));
+            map.insert("expected".into(), json!(expected));
+            map.insert("actual".into(), json!(actual));
+        }
+        BuildError::DisplayNeedsSevenOutputs { actual } => {
+            map.insert("actual".into(), json!(actual));
+        }
+        BuildError::TooLarge => {}
+    }
+    value
+}
+
+fn attempt_json(index: usize, attempt: &BuildAttempt) -> Value {
+    json!({
+        "index": index + 1,
+        "layout": attempt.layout_name(),
+        "kind": attempt.error.kind(),
+        "message": attempt.error.to_string(),
+    })
+}
+
+fn build_failure_hint(error: &BuildError) -> &'static str {
+    match error {
+        BuildError::SequentialUnsupported { .. } => {
+            "物理后端只支持组合逻辑；先用「波形」面板验证时序行为，或只构建组合部分。"
+        }
+        BuildError::BadArity { .. } => "这是位级展开的内部问题，请把设计附到 issue 里。",
+        BuildError::RouteFailed { .. } => {
+            "换一种布局策略重跑；仍失败时拆分模块，减少同时布线的网络数。"
+        }
+        BuildError::DisplayNeedsSevenOutputs { .. } => {
+            "七段夹具要求正好 7 位输出（seg[6:0]）；改用灯列或调整输出位宽。"
+        }
+        BuildError::TooLarge => "设计超出板面；拆分模块或减少门数后再试。",
     }
 }
 
@@ -1269,6 +1357,46 @@ mod tests {
         assert_eq!(inputs[0]["kind"], "lever");
         assert_eq!(outputs[0]["kind"], "lamp");
         assert_eq!(inputs[0]["y"], 1);
+    }
+
+    #[test]
+    fn physical_endpoint_honours_the_layout_strategy() {
+        let request = post(
+            "/api/physical",
+            r#"{"source":"module m(input a, input b, output y) { assign y = a ^ b; }","save":false,"layout":"linear"}"#,
+        );
+        let value = body_json(&route(&request, Path::new(".")));
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["physical"]["layout"], "linear");
+    }
+
+    #[test]
+    fn build_failure_json_points_at_the_failing_net() {
+        let failure = BuildFailure {
+            error: BuildError::RouteFailed {
+                from: (3, 4),
+                to: (80, 6),
+                net: "g7".into(),
+            },
+            attempts: vec![BuildAttempt {
+                pitch_x: 16,
+                pitch_z: 11,
+                linear: true,
+                per_row: 8,
+                error: BuildError::TooLarge,
+            }],
+        };
+        let value = build_failure_json(&failure);
+        assert_eq!(value["kind"], "route_failed");
+        assert_eq!(value["net"], "g7");
+        assert_eq!(value["from"], json!([3, 4]));
+        assert_eq!(value["to"], json!([80, 6]));
+        assert!(value["hint"].as_str().unwrap().contains("布局策略"));
+        assert_eq!(
+            value["attempts"][0]["layout"],
+            "线性 · 每行 8 门 · 间距 16×11"
+        );
+        assert_eq!(value["attempts"][0]["kind"], "too_large");
     }
 
     #[test]
