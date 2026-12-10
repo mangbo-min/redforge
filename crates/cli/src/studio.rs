@@ -22,12 +22,14 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use redforge_core::ast::Module;
 use redforge_core::bitblast::BitDesign;
 use redforge_core::diag::{Diag, DiagBag, Level};
 use redforge_core::ir::{Direction, Netlist};
 use redforge_core::physical::build::{build as build_physical, lower_to_nand, Built, NandNetlist};
 use redforge_core::physical::PhysicalBlock;
-use redforge_core::{blast, compile_source, ExportOptions};
+use redforge_core::project::{self, FileMap, ProjectFile};
+use redforge_core::{blast, sim, ExportOptions};
 
 const INDEX_HTML: &str = include_str!("../assets/studio.html");
 const STUDIO_CSS: &str = include_str!("../assets/studio.css");
@@ -216,8 +218,10 @@ fn route(request: &Request, root: &Path) -> Response {
         ),
         ("GET", "/api/examples") => json_response(200, &list_examples(root)),
         ("GET", "/api/example") => example_response(request, root),
+        ("GET", "/api/project") => project_response(root),
         ("POST", "/api/compile") => compile_response(request),
         ("POST", "/api/eval") => eval_response(request),
+        ("POST", "/api/wave") => wave_response(request),
         ("POST", "/api/physical") => physical_response(request, root),
         ("POST", "/api/save") => save_response(request, root),
         ("GET", "/favicon.ico") => Response {
@@ -263,34 +267,112 @@ fn example_response(request: &Request, root: &Path) -> Response {
 }
 
 #[derive(Deserialize)]
-struct SourceRequest {
+struct FileInput {
+    name: String,
+    #[serde(default)]
     source: String,
+}
+
+#[derive(Deserialize)]
+struct SourceRequest {
+    #[serde(default)]
+    files: Vec<FileInput>,
+    #[serde(default)]
+    source: Option<String>,
     #[serde(default)]
     top: Option<String>,
 }
 
+impl SourceRequest {
+    fn project(&self) -> Vec<ProjectFile> {
+        project_files(&self.files, &self.source)
+    }
+}
+
 #[derive(Deserialize)]
 struct PhysicalRequest {
-    source: String,
+    #[serde(default)]
+    files: Vec<FileInput>,
+    #[serde(default)]
+    source: Option<String>,
     #[serde(default)]
     top: Option<String>,
     #[serde(default = "default_true")]
     save: bool,
 }
 
+impl PhysicalRequest {
+    fn project(&self) -> Vec<ProjectFile> {
+        project_files(&self.files, &self.source)
+    }
+}
+
 #[derive(Deserialize)]
 struct SaveRequest {
-    name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
     source: String,
 }
 
 #[derive(Deserialize)]
 struct EvalRequest {
-    source: String,
+    #[serde(default)]
+    files: Vec<FileInput>,
+    #[serde(default)]
+    source: Option<String>,
     #[serde(default)]
     top: Option<String>,
     #[serde(default)]
     inputs: BTreeMap<String, Value>,
+}
+
+impl EvalRequest {
+    fn project(&self) -> Vec<ProjectFile> {
+        project_files(&self.files, &self.source)
+    }
+}
+
+#[derive(Deserialize)]
+struct WaveRequest {
+    #[serde(default)]
+    files: Vec<FileInput>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    top: Option<String>,
+    #[serde(default)]
+    ticks: usize,
+    #[serde(default)]
+    stimulus: BTreeMap<String, Vec<u64>>,
+}
+
+impl WaveRequest {
+    fn project(&self) -> Vec<ProjectFile> {
+        project_files(&self.files, &self.source)
+    }
+}
+
+fn project_files(files: &[FileInput], source: &Option<String>) -> Vec<ProjectFile> {
+    if files.is_empty() {
+        vec![ProjectFile::new(
+            "editor.rf",
+            source.clone().unwrap_or_default(),
+        )]
+    } else {
+        files
+            .iter()
+            .map(|file| {
+                let name = if file.name.trim().is_empty() {
+                    "untitled.rf".to_string()
+                } else {
+                    file.name.clone()
+                };
+                ProjectFile::new(name, file.source.clone())
+            })
+            .collect()
+    }
 }
 
 fn default_true() -> bool {
@@ -303,13 +385,13 @@ fn compile_response(request: &Request) -> Response {
         Err(res) => return res,
     };
     let started = Instant::now();
-    let analysis = analyze(&body.source, body.top.as_deref());
+    let analysis = analyze(&body.project(), body.top.as_deref());
     let ok = !analysis.bag.has_errors() && analysis.nand.is_some();
     json_response(
         200,
         &json!({
             "ok": ok,
-            "diags": diags_json(&analysis.bag),
+            "diags": diags_json(&analysis.bag, &analysis.map),
             "stats": stats_json(&analysis),
             "elapsedMs": started.elapsed().as_millis(),
         }),
@@ -327,8 +409,8 @@ fn eval_response(request: &Request) -> Response {
         Err(res) => return res,
     };
     let started = Instant::now();
-    let analysis = analyze(&body.source, body.top.as_deref());
-    let diags = diags_json(&analysis.bag);
+    let analysis = analyze(&body.project(), body.top.as_deref());
+    let diags = diags_json(&analysis.bag, &analysis.map);
     let stats = stats_json(&analysis);
     if analysis.bag.has_errors() {
         return json_response(200, &json!({ "ok": false, "diags": diags, "stats": stats }));
@@ -346,7 +428,7 @@ fn eval_response(request: &Request) -> Response {
                 "ok": false,
                 "diags": diags,
                 "stats": stats,
-                "error": "时序设计需要逐拍激励；组合求值只支持纯组合电路（波形面板在 M5-b）",
+                "error": "时序设计需要逐拍激励；请用「波形」标签页运行，组合求值只支持纯组合电路",
             }),
         );
     }
@@ -371,15 +453,85 @@ fn eval_response(request: &Request) -> Response {
     )
 }
 
+fn wave_response(request: &Request) -> Response {
+    let body: WaveRequest = match parse_json(request) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let started = Instant::now();
+    let analysis = analyze(&body.project(), body.top.as_deref());
+    let diags = diags_json(&analysis.bag, &analysis.map);
+    let stats = stats_json(&analysis);
+    if analysis.bag.has_errors() {
+        return json_response(200, &json!({ "ok": false, "diags": diags, "stats": stats }));
+    }
+
+    let stimulus: BTreeMap<String, Vec<u128>> = body
+        .stimulus
+        .iter()
+        .map(|(name, values)| {
+            (
+                name.clone(),
+                values.iter().map(|value| *value as u128).collect(),
+            )
+        })
+        .collect();
+    let ticks = if body.ticks == 0 { 8 } else { body.ticks };
+    let trace = sim::run(&analysis.net, ticks, &stimulus);
+    let frames: Vec<Value> = trace
+        .ticks
+        .iter()
+        .enumerate()
+        .map(|(tick, frame)| {
+            json!({
+                "tick": tick,
+                "inputs": wave_values_json(&frame.inputs),
+                "outputs": wave_values_json(&frame.outputs),
+            })
+        })
+        .collect();
+
+    json_response(
+        200,
+        &json!({
+            "ok": true,
+            "diags": diags,
+            "stats": stats,
+            "sequential": trace.sequential,
+            "clock": trace.clock,
+            "inputs": port_list(&analysis.net, Direction::Input),
+            "outputs": port_list(&analysis.net, Direction::Output),
+            "ticks": frames,
+            "elapsedMs": started.elapsed().as_millis(),
+        }),
+    )
+}
+
+fn wave_values_json(values: &BTreeMap<String, u128>) -> Value {
+    let mut map = serde_json::Map::new();
+    for (name, value) in values {
+        let low = if *value > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            *value as u64
+        };
+        map.insert(
+            name.clone(),
+            json!({ "value": low, "hex": format!("0x{value:x}") }),
+        );
+    }
+    Value::Object(map)
+}
+
 fn physical_response(request: &Request, root: &Path) -> Response {
     let body: PhysicalRequest = match parse_json(request) {
         Ok(v) => v,
         Err(res) => return res,
     };
     let started = Instant::now();
-    let analysis = analyze(&body.source, body.top.as_deref());
+    let analysis = analyze(&body.project(), body.top.as_deref());
     let stats = stats_json(&analysis);
-    let diags = diags_json(&analysis.bag);
+    let diags = diags_json(&analysis.bag, &analysis.map);
     if analysis.bag.has_errors() || analysis.nand.is_none() {
         return json_response(200, &json!({ "ok": false, "diags": diags, "stats": stats }));
     }
@@ -442,27 +594,104 @@ fn physical_response(request: &Request, root: &Path) -> Response {
     }
 }
 
+fn project_response(root: &Path) -> Response {
+    let mut files = Vec::new();
+    collect_project_files(root, root, 0, &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let list: Vec<Value> = files
+        .into_iter()
+        .map(|(path, source)| json!({ "path": path, "source": source }))
+        .collect();
+    json_response(
+        200,
+        &json!({ "root": root.display().to_string(), "files": list }),
+    )
+}
+
+fn collect_project_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, String)>) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.')
+            || matches!(
+                name.as_ref(),
+                "target" | "redforge-out" | "node_modules" | "1.20.4"
+            )
+        {
+            continue;
+        }
+        if path.is_dir() {
+            collect_project_files(root, &path, depth + 1, out);
+        } else if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rf"))
+        {
+            let Ok(meta) = path.metadata() else {
+                continue;
+            };
+            if meta.len() > 1_000_000 {
+                continue;
+            }
+            let Ok(source) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, source));
+        }
+    }
+}
+
 fn save_response(request: &Request, root: &Path) -> Response {
     let body: SaveRequest = match parse_json(request) {
         Ok(v) => v,
         Err(res) => return res,
     };
-    let Some(stem) = safe_stem(&body.name) else {
-        return json_response(400, &json!({ "error": "文件名只能包含字母、数字、_ 和 -" }));
+    let (path, display) = if let Some(raw) = body.path.as_deref() {
+        let Some(rel) = safe_project_path(raw) else {
+            return json_response(
+                400,
+                &json!({ "error": "路径必须是工程内的相对 .rf 路径（不能包含 .. 或绝对路径）" }),
+            );
+        };
+        let display = rel.to_string_lossy().replace('\\', "/");
+        (root.join(&rel), display)
+    } else if let Some(raw) = body.name.as_deref() {
+        let Some(stem) = safe_stem(raw) else {
+            return json_response(400, &json!({ "error": "文件名只能包含字母、数字、_ 和 -" }));
+        };
+        let rel = PathBuf::from("examples").join(format!("{stem}.rf"));
+        (root.join(&rel), rel.to_string_lossy().replace('\\', "/"))
+    } else {
+        return json_response(400, &json!({ "error": "缺少 path 或 name" }));
     };
-    let dir = root.join("examples");
-    if let Err(e) = fs::create_dir_all(&dir) {
-        return json_response(
-            500,
-            &json!({ "error": format!("无法创建 {}: {e}", dir.display()) }),
-        );
+
+    if let Some(parent) = path.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            return json_response(
+                500,
+                &json!({ "error": format!("无法创建 {}: {e}", parent.display()) }),
+            );
+        }
     }
-    let path = dir.join(format!("{stem}.rf"));
+    let name = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("design")
+        .to_string();
     match fs::write(&path, body.source.as_bytes()) {
-        Ok(()) => json_response(
-            200,
-            &json!({ "ok": true, "name": stem, "path": path.display().to_string() }),
-        ),
+        Ok(()) => json_response(200, &json!({ "ok": true, "name": name, "path": display })),
         Err(e) => json_response(
             500,
             &json!({ "error": format!("写入 {} 失败: {e}", path.display()) }),
@@ -470,15 +699,54 @@ fn save_response(request: &Request, root: &Path) -> Response {
     }
 }
 
+fn safe_project_path(raw: &str) -> Option<PathBuf> {
+    let normalized = raw.trim().replace('\\', "/");
+    if normalized.is_empty() || normalized.len() > 200 {
+        return None;
+    }
+    if normalized.starts_with('/') || normalized.contains(':') {
+        return None;
+    }
+    let mut path = PathBuf::new();
+    let mut parts = 0;
+    for part in normalized.split('/') {
+        if part.is_empty() {
+            continue;
+        }
+        if part == "." || part == ".." || part.starts_with('.') {
+            return None;
+        }
+        if !part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            return None;
+        }
+        path.push(part);
+        parts += 1;
+    }
+    if parts == 0
+        || path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_none_or(|ext| !ext.eq_ignore_ascii_case("rf"))
+    {
+        return None;
+    }
+    Some(path)
+}
+
 struct Analysis {
+    modules: Vec<Module>,
     net: Netlist,
     design: Option<BitDesign>,
     nand: Option<NandNetlist>,
     bag: DiagBag,
+    map: FileMap,
 }
 
-fn analyze(source: &str, top: Option<&str>) -> Analysis {
-    let (_, net, mut bag) = compile_source(source, top);
+fn analyze(files: &[ProjectFile], top: Option<&str>) -> Analysis {
+    let (modules, net, mut bag, map) = project::compile(files, top);
     let mut design = None;
     let mut nand = None;
     if !bag.has_errors() {
@@ -492,19 +760,29 @@ fn analyze(source: &str, top: Option<&str>) -> Analysis {
         design = Some(blasted);
     }
     Analysis {
+        modules,
         net,
         design,
         nand,
         bag,
+        map,
     }
 }
 
-fn diags_json(bag: &DiagBag) -> Value {
+fn diags_json(bag: &DiagBag, map: &FileMap) -> Value {
     Value::Array(
         bag.items
             .iter()
             .map(|d| {
                 let (line, col) = d.span.map(|s| (s.line, s.col)).unwrap_or((0, 0));
+                let (file, local_line) = if line > 0 {
+                    match map.locate(line) {
+                        Some((name, local)) => (Some(name.to_string()), local),
+                        None => (None, line),
+                    }
+                } else {
+                    (None, 0)
+                };
                 json!({
                     "level": match d.level {
                         Level::Error => "error",
@@ -512,7 +790,8 @@ fn diags_json(bag: &DiagBag) -> Value {
                     },
                     "code": d.code,
                     "message": d.message,
-                    "line": line,
+                    "file": file,
+                    "line": local_line,
                     "col": col,
                 })
             })
@@ -521,8 +800,21 @@ fn diags_json(bag: &DiagBag) -> Value {
 }
 
 fn stats_json(analysis: &Analysis) -> Value {
+    let modules: Vec<Value> = analysis
+        .modules
+        .iter()
+        .map(|module| {
+            let file = analysis
+                .map
+                .locate(module.span.line)
+                .map(|(name, _)| name.to_string());
+            json!({ "name": module.name, "file": file })
+        })
+        .collect();
     json!({
         "module": analysis.net.name,
+        "files": analysis.map.files().count(),
+        "modules": modules,
         "signals": analysis.net.values.len(),
         "bitGates": analysis.design.as_ref().map(|d| d.gate_count()).unwrap_or(0),
         "dffs": analysis.net.dff_count(),
@@ -996,5 +1288,188 @@ mod tests {
         assert!(safe_stem("../x").is_none());
         assert!(safe_stem("a b").is_none());
         assert!(safe_stem("").is_none());
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("redforge-studio-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn compile_endpoint_merges_project_files() {
+        let body = json!({
+            "files": [
+                {
+                    "name": "child.rf",
+                    "source": "module child(input a, output y) { assign y = ~a; }\n"
+                },
+                {
+                    "name": "top.rf",
+                    "source": "module top(input p, output q) { cell child u(.a(p), .y(q)); }\n"
+                }
+            ],
+            "top": "top"
+        })
+        .to_string();
+        let response = route(&post("/api/compile", &body), Path::new("."));
+        let value = body_json(&response);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["stats"]["module"], "top");
+        assert_eq!(value["stats"]["files"], 2);
+        let modules = value["stats"]["modules"].as_array().unwrap();
+        assert_eq!(modules.len(), 2);
+        assert_eq!(modules[1]["name"], "top");
+        assert_eq!(modules[1]["file"], "top.rf");
+    }
+
+    #[test]
+    fn compile_endpoint_reports_the_file_of_a_diagnostic() {
+        let body = json!({
+            "files": [
+                { "name": "good.rf", "source": "module good(input a, output y) { assign y = a; }\n" },
+                { "name": "bad.rf", "source": "module bad(input a\n{\n}\n" }
+            ]
+        })
+        .to_string();
+        let response = route(&post("/api/compile", &body), Path::new("."));
+        let value = body_json(&response);
+        assert_eq!(value["ok"], false);
+        let diags = value["diags"].as_array().unwrap();
+        let bad = diags
+            .iter()
+            .find(|diag| diag["file"] == "bad.rf")
+            .expect("diagnostic attributed to bad.rf");
+        assert_eq!(bad["line"], 2);
+    }
+
+    #[test]
+    fn save_endpoint_writes_a_nested_project_path() {
+        let root = temp_root("save-nested");
+        let body = json!({
+            "path": "src/main.rf",
+            "source": "module m(input a, output y) { assign y = a; }\n"
+        })
+        .to_string();
+        let response = route(&post("/api/save", &body), &root);
+        assert_eq!(response.status, 200);
+        let value = body_json(&response);
+        assert_eq!(value["path"], "src/main.rf");
+        assert!(root.join("src").join("main.rf").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_endpoint_rejects_escaping_paths() {
+        for path in [
+            "../evil.rf",
+            "C:/evil.rf",
+            "src/../../evil.rf",
+            "src/evil.txt",
+        ] {
+            let body = json!({ "path": path, "source": "module m() { }" }).to_string();
+            let response = route(&post("/api/save", &body), Path::new("."));
+            assert_eq!(response.status, 400, "{path} should be rejected");
+        }
+    }
+
+    #[test]
+    fn project_endpoint_lists_only_project_rf_files() {
+        let root = temp_root("project-list");
+        fs::create_dir_all(root.join("examples")).unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::write(root.join("examples").join("a.rf"), "module a() { }\n").unwrap();
+        fs::write(root.join("examples").join(".hidden.rf"), "module h() { }\n").unwrap();
+        fs::write(root.join("target").join("b.rf"), "module b() { }\n").unwrap();
+        fs::write(root.join("notes.txt"), "not source\n").unwrap();
+
+        let response = project_response(&root);
+        let value = body_json(&response);
+        let files = value["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["path"], "examples/a.rf");
+        assert!(files[0]["source"].as_str().unwrap().contains("module a"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave_endpoint_runs_a_clocked_design() {
+        let body = json!({
+            "source": "module dff(input clk, input rst_n, input d, output q) {\n\
+                        reg r;\n\
+                        always @(posedge clk or negedge rst_n) {\n\
+                          if (!rst_n) r <= 1'b0;\n\
+                          else r <= d;\n\
+                        }\n\
+                        assign q = r;\n\
+                      }",
+            "ticks": 4,
+            "stimulus": {
+                "rst_n": [0, 1, 1, 1],
+                "d": [1, 1, 0, 0]
+            }
+        })
+        .to_string();
+        let response = route(&post("/api/wave", &body), Path::new("."));
+        assert_eq!(response.status, 200);
+        let value = body_json(&response);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["sequential"], true);
+        assert_eq!(value["clock"], "clk");
+        let ticks = value["ticks"].as_array().unwrap();
+        assert_eq!(ticks.len(), 4);
+        assert_eq!(ticks[0]["outputs"]["q"]["value"], 0);
+        assert_eq!(ticks[1]["outputs"]["q"]["value"], 1);
+        assert_eq!(ticks[2]["outputs"]["q"]["value"], 0);
+        assert_eq!(ticks[3]["outputs"]["q"]["value"], 0);
+    }
+
+    #[test]
+    fn wave_endpoint_evaluates_combinational_logic() {
+        let body = json!({
+            "source": "module m(input a, input b, output y) { assign y = a & b; }",
+            "ticks": 3,
+            "stimulus": { "a": [1, 1, 0], "b": [0, 1, 1] }
+        })
+        .to_string();
+        let response = route(&post("/api/wave", &body), Path::new("."));
+        let value = body_json(&response);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["sequential"], false);
+        let ticks = value["ticks"].as_array().unwrap();
+        assert_eq!(ticks[0]["outputs"]["y"]["value"], 0);
+        assert_eq!(ticks[1]["outputs"]["y"]["value"], 1);
+        assert_eq!(ticks[2]["outputs"]["y"]["value"], 0);
+    }
+
+    #[test]
+    fn wave_endpoint_reports_syntax_errors() {
+        let body = json!({
+            "source": "module bad(input a\n{\n}\n",
+            "ticks": 2
+        })
+        .to_string();
+        let response = route(&post("/api/wave", &body), Path::new("."));
+        let value = body_json(&response);
+        assert_eq!(value["ok"], false);
+        assert!(!value["diags"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn safe_project_path_accepts_nested_rf_and_rejects_escapes() {
+        assert_eq!(
+            safe_project_path("examples/foo.rf"),
+            Some(PathBuf::from("examples").join("foo.rf"))
+        );
+        assert_eq!(
+            safe_project_path("src/sub/foo.RF"),
+            Some(PathBuf::from("src").join("sub").join("foo.RF"))
+        );
+        assert!(safe_project_path("../foo.rf").is_none());
+        assert!(safe_project_path("/tmp/foo.rf").is_none());
+        assert!(safe_project_path("foo.txt").is_none());
+        assert!(safe_project_path("").is_none());
     }
 }

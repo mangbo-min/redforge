@@ -1,0 +1,11 @@
+// 多文件工程示例：半加器。
+// 这个文件只定义一个可复用的子模块，不包含顶层。
+module half_adder (
+  input  a,
+  input  b,
+  output sum,
+  output carry
+) {
+  assign sum   = a ^ b;
+  assign carry = a & b;
+}

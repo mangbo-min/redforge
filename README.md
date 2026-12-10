@@ -88,6 +88,11 @@ cargo run -p redforge-cli -- physical examples/counter1.rf -o counter1.schem
 cargo run -p redforge-cli -- gui
 cargo run -p redforge-cli -- ast    examples/adder8.rf
 
+# 多文件工程：传入多个文件或一个目录，用 --top 选择顶层模块
+cargo run -p redforge-cli -- check  examples/multi --top ripple_add2
+cargo run -p redforge-cli -- report examples/multi --top ripple_add2
+cargo run -p redforge-cli -- physical examples/multi --top ripple_add2 -o ripple_add2.schem
+
 # 从 DSL 直接生成真实红石 .schem 与 harness spec
 cargo run -p redforge-core --example physical_from_dsl -- examples/full_adder.rf `
   ..\redstone-harness\schems\auto_full_adder.schem `
@@ -204,7 +209,7 @@ redforge physical examples/counter1.rf  -o counter1.schem
 细节见 [M4 技术报告](docs/technical-report-m4.md) 与
 [ADR-0006](docs/adr/0006-sequential-and-simulation.md)。
 
-## 图形工作台（M5-a）
+## 图形工作台（M5-a / M5-b）
 
 一条命令启动本地面板：
 
@@ -215,23 +220,29 @@ cargo run -p redforge-cli -- gui
 ```
 
 - 只监听 `127.0.0.1`，默认端口 `7878`；`--port` 换端口，`--no-open` 不自动开浏览器。
-- 左侧加载 `examples/` 下的 `.rf`，中间是带语法高亮、行号和 Ctrl+Enter 的编辑器。
-- **编译**：诊断可按行跳转；统计显示模块、信号、位级门、DFF、NAND 与端口。
+- 左侧「工程文件」列出工程内所有 `.rf`，中间是多标签编辑器；文件树、标签和诊断会
+  标出未保存修改。
+- **编译**：一次编译整个工程，诊断显示 `文件:行:列`，点击会切换到对应文件并跳转；
+  统计显示模块、文件数、信号、位级门、DFF、NAND 与端口。
 - **物理构建**：真实布局布线，右侧按 Y 层查看方块、可叠加全层；`.schem` 写入
   `redforge-out/`。
 - **I/O 面板**：给输入端口填激励，组合电路一键求值并显示输出值与二进制位；
   七段输出（`seg[6:0]`）额外画出数码管预览。
 - **学习面板**：内置真值表生成器、运算符速查、最小模板和常见错误；勾选真值表即可
   生成可编译代码，不需要先学语法。
+- **积木编辑器**：点「积木」打开画布，添加输入/输出/AND/OR/XOR/NOT，拖拽移动、
+  点端口连线，一键生成 `examples/blocks_top.rf`；积木布局存在浏览器本地。
 - **物理端口**：物理构建后列出每个输入拉杆 / 输出红石灯的坐标，方便在游戏里接线。
 - **实体七段套件**：`seg[6:0]` 的小设计（包括 `seven_seg_kit.rf`）会自动把 7 盏灯
   排成 a–g 数码管，并给每段留出独立的直通馈线；大译码器仍使用原来的灯列，
   避免把板子拉得过宽。
+- **波形面板**：为每个输入填逐拍激励（逗号分隔），时钟自动翻转；画布按拍输出
+  输入/输出波形，时序电路（寄存器、计数器、密码锁）可以逐拍验证。
 - 页面资源全部内嵌，不依赖 CDN 或 npm；后端直接调用 `redforge-core`。
-- Ctrl+S 把当前源码保存到 `examples/`。
+- Ctrl+S 保存当前文件；「另存为」可把当前内容写到工程内的任意相对路径。
+- 工程根目录由 `redforge gui --dir DIR` 指定，默认是当前目录。
 
-已知限制：目前是单文件编辑，还没有多文件工程和逐拍波形面板；点阵屏是后续独立工作。
-这些排在 M5-b / M6。
+已知限制：失败定位与重跑尚未做成独立面板；点阵屏是后续独立工作。这些排在 M5-b / M6。
 
 细节见 [M5-a 技术报告](docs/technical-report-m5a.md) 与
 [ADR-0007](docs/adr/0007-local-web-studio.md)。
@@ -252,6 +263,43 @@ cargo run -p redforge-core --example physical_from_dsl -- `
 
 完整的 0–9 译码器 `seven_seg.rf` 仍然可以物理构建，但 155 个位级门在现有 A* 布线器
 下会生成较大的板子；大设计默认保留灯列，实体七段布局只对小设计自动启用。
+
+## 多文件工程（M5-b）
+
+一个工程可以拆成多个 `.rf` 文件，每个文件放一个或多个 `module`。编译器按文件名
+顺序拼接源码，并记录行号范围；诊断会映射回「文件 + 文件内行号」。
+
+```powershell
+# 目录：递归收集所有 .rf
+redforge check  examples/multi --top ripple_add2
+
+# 也可以显式列出多个文件
+redforge check examples/multi/half_adder.rf examples/multi/full_adder.rf `
+               examples/multi/top.rf --top ripple_add2
+```
+
+`examples/multi/` 是一个三层行波进位加法器：
+
+| 文件 | 模块 | 说明 |
+| --- | --- | --- |
+| `half_adder.rf` | `half_adder` | 半加器（XOR + AND） |
+| `full_adder.rf` | `full_adder` | 用两个 `half_adder` 实例拼成全加器 |
+| `top.rf` | `ripple_add2` | 顶层 2 位加法器，实例化两个 `full_adder` |
+
+模块实例化语法：
+
+```verilog
+cell full_adder f0(.a(a[0]), .b(b[0]), .cin(cin), .sum(sum[0]), .cout(c0));
+```
+
+- `cell <模块名> <实例名>(.端口(表达式), ...);`
+- 子模块端口会生成实例私有信号（`实例名__端口名`），内部信号也自动加前缀；
+- 支持递归实例化，循环依赖报 `E4101`；
+- 缺少端口连接报 `E4103`，连接到不存在的端口报 `E4104`；
+- 展开发生在语义分析前，后续位级展开、NAND 降级、布局布线都不需要感知层次。
+
+Studio 的「工程文件」树、多标签编辑、诊断文件跳转和「另存为任意相对路径」都基于
+同一套 `project` API。工程根目录可以用 `redforge gui --dir DIR` 指定。
 
 ## 结构可视化导出（M3-a，保留）
 
@@ -297,9 +345,10 @@ cargo run -p redforge-core --example physical_from_dsl -- `
 | 物理导出的 CLI 集成（`redforge physical`） | ✅（M4） |
 | 时序单元（DFF / 时钟 / 复位）的真实红石布线 | ✅（M4，见技术报告边界） |
 | 逐 tick 网表仿真 | ✅（M4） |
+| `cell` 模块实例化（多文件层次） | ✅（M5-b，递归展开） |
 | `cell` 标准单元实例化 | ⏳ 后续 |
 | `for` 循环 / 函数调用 | ⏳ 后续 |
-| 多模块层次化实例化 | ⏳ 后续 |
+| 多模块层次化实例化 | ✅（M5-b） |
 
 ## 报错码
 
@@ -352,7 +401,11 @@ node vanilla\features.js
       零基础入门指南
 - [x] 实体七段套件：自定义 a–g 灯位、独立直通馈线与石隔离，MCHPRS harness
       在 MCHPRS 与官方 1.20.4 上 18/18 通过（`examples/seven_seg_kit.rf`）
-- [ ] M5-b 工作台增强：多文件工程、逐拍波形/时钟激励面板、失败定位与重跑
+- [x] 多文件工程：目录/多文件编译、模块实例化与递归展开、文件级诊断映射、
+      Studio 工程文件树与多标签编辑（`examples/multi/`）
+- [x] 可视化积木：输入/输出/AND/OR/XOR/NOT、拖拽与端口连线、一键生成 DSL
+- [x] 逐拍波形：每个输入的逐拍激励、自动时钟翻转、输入/输出波形画布
+- [ ] M5-b 工作台增强：失败定位与重跑
 - [ ] 大译码器物理论证：把 155 门级七段译码器压进可接受的板面，或做分块拼接
 - [ ] M6 MCP Server + AI 集成：把编译、映射、布局、验证、导出、harness
       暴露为 MCP 工具，让 AI 能写 DSL、读诊断、跑原版验收并自动修复
@@ -366,6 +419,7 @@ node vanilla\features.js
 - [M4 技术报告](docs/technical-report-m4.md)
 - [v0.2.0-m4 发布说明](docs/announcement-v0.2.0-m4.md)
 - [M5-a 图形工作台技术报告](docs/technical-report-m5a.md)
+- [M5-b 多文件工程技术报告](docs/technical-report-m5b.md)
 - [v0.2.0-m5a 发布说明](docs/announcement-v0.2.0-m5a.md)
 - [DSL 入门指南](docs/dsl-beginner-guide.md)
 - [ADR-0007 本地 Web 工作台](docs/adr/0007-local-web-studio.md)

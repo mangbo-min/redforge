@@ -9,7 +9,14 @@ const els = {
   save: $('btn-save'),
   saveName: $('save-name'),
   topName: $('top-name'),
+  topModules: $('top-modules'),
   examples: $('examples'),
+  projectFiles: $('project-files'),
+  projectRoot: $('project-root'),
+  refresh: $('btn-refresh'),
+  newFile: $('btn-new'),
+  saveAs: $('btn-save-as'),
+  fileTabs: $('file-tabs'),
   fileLabel: $('file-label'),
   dirty: $('dirty'),
   gutter: $('gutter'),
@@ -35,12 +42,27 @@ const els = {
   segWrap: $('seg-wrap'),
   segCanvas: $('seg-canvas'),
   segNote: $('seg-note'),
+  waveTicks: $('wave-ticks'),
+  waveStimulus: $('wave-stimulus'),
+  waveNote: $('wave-note'),
+  waveCanvas: $('wave-canvas'),
+  waveRun: $('btn-wave-run'),
+  waveZero: $('btn-wave-zero'),
   portMap: $('port-map'),
   wizardTable: $('wizard-table'),
   wizardCode: $('wizard-code'),
   wizardInsert: $('btn-wizard-insert'),
   learnTemplate: $('learn-template'),
   templateInsert: $('btn-template-insert'),
+  blocksBtn: $('btn-blocks'),
+  blockOverlay: $('block-overlay'),
+  blockCanvas: $('block-canvas'),
+  blockWires: $('block-wires'),
+  blockHint: $('block-hint'),
+  blockEmpty: $('block-empty'),
+  blocksCode: $('btn-blocks-code'),
+  blocksClear: $('btn-blocks-clear'),
+  blocksClose: $('btn-blocks-close'),
   toast: $('toast'),
 }
 
@@ -73,7 +95,10 @@ const COLORS = {
 }
 
 const state = {
-  source: '',
+  files: new Map(),
+  open: [],
+  active: '',
+  root: '',
   dirty: false,
   busy: false,
   examples: [],
@@ -84,6 +109,8 @@ const state = {
   lastStats: null,
   evalBusy: false,
   lastEval: null,
+  lastWave: null,
+  waveSignature: '',
   lastPorts: null,
   wizardBits: [0, 0, 0, 0],
 }
@@ -179,6 +206,9 @@ function setBusy(busy, text) {
   els.compile.disabled = busy
   els.physical.disabled = busy
   els.save.disabled = busy
+  if (els.saveAs) els.saveAs.disabled = busy
+  if (els.refresh) els.refresh.disabled = busy
+  if (els.newFile) els.newFile.disabled = busy
   if (busy) setStatus('busy', text || '处理中…')
 }
 
@@ -191,7 +221,6 @@ function toast(message) {
 
 function updateEditor() {
   const source = els.code.value
-  state.source = source
   els.highlight.innerHTML = highlight(source) + '\n'
   const lineCount = Math.max(1, source.split('\n').length)
   els.gutter.textContent = Array.from({ length: lineCount }, (_, i) => i + 1).join('\n')
@@ -213,17 +242,212 @@ function updateCursor() {
   els.cursor.textContent = `第 ${line} 行, 第 ${col} 列`
 }
 
+function syncEditorToFile() {
+  if (!state.active) return
+  const file = state.files.get(state.active)
+  if (file) file.source = els.code.value
+}
+
+function anyDirty() {
+  for (const file of state.files.values()) {
+    if (file.dirty) return true
+  }
+  return false
+}
+
 function markDirty() {
+  if (state.active) {
+    const file = state.files.get(state.active)
+    if (file) file.dirty = true
+  }
   state.dirty = true
   els.dirty.hidden = false
+  renderTabs()
+  renderProjectFiles()
+}
+
+function openFile(path) {
+  if (!state.files.has(path)) return false
+  if (state.active === path) {
+    els.fileLabel.textContent = path
+    return true
+  }
+  syncEditorToFile()
+  state.active = path
+  if (!state.open.includes(path)) state.open.push(path)
+  const file = state.files.get(path)
+  els.code.value = file.source
+  els.fileLabel.textContent = path
+  state.dirty = !!file.dirty
+  els.dirty.hidden = !file.dirty
+  els.saveName.value = path
+  updateEditor()
+  renderTabs()
+  renderProjectFiles()
+  els.code.focus()
+  return true
 }
 
 function setSource(source, label) {
-  els.code.value = source
-  els.fileLabel.textContent = label
-  state.dirty = false
-  els.dirty.hidden = true
-  updateEditor()
+  const path = label.includes('/') ? label : `examples/${label}`
+  syncEditorToFile()
+  state.files.set(path, { source, dirty: true })
+  state.active = ''
+  openFile(path)
+  markDirty()
+}
+
+function renderProjectFiles() {
+  if (!els.projectFiles) return
+  els.projectFiles.innerHTML = ''
+  const paths = [...state.files.keys()].sort()
+  if (!paths.length) {
+    els.projectFiles.innerHTML = '<li class="muted">工程里没有 .rf 文件</li>'
+    return
+  }
+  for (const path of paths) {
+    const file = state.files.get(path)
+    const item = document.createElement('li')
+    const button = document.createElement('button')
+    const name = document.createElement('span')
+    name.className = 'file-name'
+    name.textContent = path
+    button.title = path
+    button.appendChild(name)
+    if (file && file.dirty) {
+      const dot = document.createElement('span')
+      dot.className = 'file-dirty'
+      dot.textContent = '●'
+      dot.title = '未保存'
+      button.appendChild(dot)
+    }
+    if (path === state.active) button.classList.add('active')
+    button.addEventListener('click', () => {
+      if (!state.busy) openFile(path)
+    })
+    item.appendChild(button)
+    els.projectFiles.appendChild(item)
+  }
+}
+
+function renderTabs() {
+  if (!els.fileTabs) return
+  els.fileTabs.innerHTML = ''
+  for (const path of state.open) {
+    const file = state.files.get(path)
+    if (!file) continue
+    const tab = document.createElement('div')
+    tab.className = `file-tab${path === state.active ? ' active' : ''}`
+    const name = document.createElement('span')
+    name.className = 'tab-name'
+    name.textContent = path
+    name.title = path
+    name.addEventListener('click', () => {
+      if (!state.busy) openFile(path)
+    })
+    tab.appendChild(name)
+    if (file.dirty) {
+      const dot = document.createElement('span')
+      dot.className = 'tab-dirty'
+      dot.textContent = '●'
+      dot.title = '未保存'
+      tab.appendChild(dot)
+    }
+    const close = document.createElement('span')
+    close.className = 'tab-close'
+    close.textContent = '×'
+    close.title = '关闭标签（不删除文件）'
+    close.addEventListener('click', (event) => {
+      event.stopPropagation()
+      closeTab(path)
+    })
+    tab.appendChild(close)
+    els.fileTabs.appendChild(tab)
+  }
+}
+
+function closeTab(path) {
+  const file = state.files.get(path)
+  if (file && file.dirty && !window.confirm(`${path} 有未保存修改，仍要关闭标签吗？`)) {
+    return
+  }
+  if (state.active === path) syncEditorToFile()
+  state.open = state.open.filter((open) => open !== path)
+  if (state.active === path) {
+    state.active = ''
+    const next = state.open[state.open.length - 1] || [...state.files.keys()].sort()[0] || ''
+    if (next) {
+      openFile(next)
+    } else {
+      els.code.value = ''
+      els.fileLabel.textContent = '未打开文件'
+      state.dirty = false
+      els.dirty.hidden = true
+      updateEditor()
+    }
+  }
+  renderTabs()
+  renderProjectFiles()
+}
+
+async function refreshProject() {
+  if (state.busy) return
+  if (anyDirty() && !window.confirm('有未保存修改，刷新会用磁盘内容覆盖它们。继续？')) return
+  const data = await api('/api/project')
+  state.root = data.root || ''
+  els.projectRoot.textContent = state.root
+  const files = Array.isArray(data.files) ? data.files : []
+  state.files = new Map(files.map((file) => [file.path, { source: file.source, dirty: false }]))
+  state.open = state.open.filter((path) => state.files.has(path))
+  if (state.active && state.files.has(state.active)) {
+    const file = state.files.get(state.active)
+    els.code.value = file.source
+    state.dirty = false
+    els.dirty.hidden = true
+    updateEditor()
+  } else {
+    state.active = ''
+  }
+  renderProjectFiles()
+  renderTabs()
+  if (!state.active) {
+    const preferred = ['examples/xor1.rf', ...[...state.files.keys()].sort()].find((path) =>
+      state.files.has(path))
+    if (preferred) {
+      openFile(preferred)
+      const stem = preferred.split('/').pop().replace(/\.rf$/i, '')
+      const file = state.files.get(preferred)
+      if (file && new RegExp(`\\bmodule\\s+${stem}\\b`).test(file.source)) {
+        els.topName.value = stem
+      }
+    } else {
+      setSource(STARTER, 'untitled.rf')
+    }
+  }
+}
+
+function newProjectFile() {
+  const raw = window.prompt(
+    '新文件路径（相对工程根目录）',
+    'examples/new_module.rf',
+  )
+  if (!raw) return
+  const path = raw.trim().replace(/\\/g, '/')
+  if (!/\.rf$/i.test(path)) {
+    toast('文件名必须以 .rf 结尾')
+    return
+  }
+  if (state.files.has(path)) {
+    openFile(path)
+    return
+  }
+  const stem = path.split('/').pop().replace(/\.rf$/i, '')
+  const moduleName = stem.replace(/[^A-Za-z0-9_]/g, '_').replace(/^([^A-Za-z_])/, 'm_$1') || 'module_new'
+  const source = `module ${moduleName} (\n  input  a,\n  output y\n) {\n  assign y = a;\n}\n`
+  state.files.set(path, { source, dirty: true })
+  openFile(path)
+  markDirty()
+  toast(`已创建 ${path}（按 Ctrl+S 写入磁盘）`)
 }
 
 async function refreshExamples() {
@@ -242,7 +466,7 @@ async function refreshExamples() {
     button.addEventListener('click', async () => {
       if (state.busy) return
       try {
-        await loadExample(name)
+        await openExample(name)
         await compile()
       } catch (error) {
         toast(error.message)
@@ -253,17 +477,33 @@ async function refreshExamples() {
   }
 }
 
-async function loadExample(name) {
-  const example = await api(`/api/example?name=${encodeURIComponent(name)}`)
+async function openExample(name) {
+  const path = `examples/${name}.rf`
+  if (!state.files.has(path)) {
+    const example = await api(`/api/example?name=${encodeURIComponent(name)}`)
+    state.files.set(path, { source: example.source, dirty: false })
+  }
   state.currentExample = name
-  setSource(example.source, `${name}.rf`)
-  els.saveName.value = name
-  await refreshExamples()
+  openFile(path)
+  const stem = path.split('/').pop().replace(/\.rf$/i, '')
+  const file = state.files.get(path)
+  if (file && new RegExp(`\\bmodule\\s+${stem}\\b`).test(file.source)) {
+    els.topName.value = stem
+  }
 }
 
 function topName() {
   const value = els.topName.value.trim()
   return value || null
+}
+
+function projectPayload() {
+  syncEditorToFile()
+  const files = [...state.files.entries()].map(([name, file]) => ({
+    name,
+    source: file.source,
+  }))
+  return { files, top: topName() }
 }
 
 async function compile() {
@@ -272,7 +512,7 @@ async function compile() {
   const started = performance.now()
   let autoEval = false
   try {
-    const result = await api('/api/compile', { source: els.code.value, top: topName() })
+    const result = await api('/api/compile', projectPayload())
     renderDiagnostics(result.diags || [])
     renderStats(result.stats)
     renderIo(result.stats)
@@ -299,11 +539,7 @@ async function physical() {
   if (state.busy) return
   setBusy(true, '物理构建中…（可能需要数分钟）')
   try {
-    const result = await api('/api/physical', {
-      source: els.code.value,
-      top: topName(),
-      save: true,
-    })
+    const result = await api('/api/physical', { ...projectPayload(), save: true })
     renderDiagnostics(result.diags || [])
     renderStats(result.stats, result.physical)
     state.lastStats = result.stats
@@ -331,18 +567,40 @@ async function physical() {
   }
 }
 
-async function save() {
+async function save(asPath = false) {
   if (state.busy) return
-  const name = els.saveName.value.trim() ||
-    (state.lastStats && state.lastStats.module) || 'design'
+  syncEditorToFile()
+  const typed = els.saveName.value.trim()
+  const path = asPath ? typed : (state.active || typed)
+  if (!path) {
+    toast('先填写保存路径')
+    return
+  }
+  const file = state.files.get(state.active)
+  const source = file ? file.source : els.code.value
   try {
-    const result = await api('/api/save', { name, source: els.code.value })
-    els.fileLabel.textContent = `${result.name}.rf`
-    state.currentExample = result.name
+    const result = await api('/api/save', { path, source })
+    const savedPath = result.path
+    const previous = state.active
+    if (savedPath !== previous) {
+      if (previous && state.files.has(previous)) state.files.delete(previous)
+      state.files.set(savedPath, { source, dirty: false })
+      state.open = state.open.map((open) => (open === previous ? savedPath : open))
+      if (!state.open.includes(savedPath)) state.open.push(savedPath)
+      state.active = savedPath
+    } else if (file) {
+      file.dirty = false
+    }
     state.dirty = false
     els.dirty.hidden = true
-    await refreshExamples()
-    toast(`已保存到 ${result.path}`)
+    els.fileLabel.textContent = savedPath
+    els.saveName.value = savedPath
+    state.currentExample = savedPath.startsWith('examples/')
+      ? savedPath.slice('examples/'.length, -'.rf'.length)
+      : ''
+    renderTabs()
+    renderProjectFiles()
+    toast(`已保存到 ${savedPath}`)
   } catch (error) {
     toast(error.message)
   }
@@ -359,7 +617,10 @@ function renderDiagnostics(diagnostics) {
     item.className = diag.level === 'warning' ? 'warning' : 'error'
     const loc = document.createElement('span')
     loc.className = 'diag-loc'
-    loc.textContent = diag.line ? `${diag.line}:${diag.col || 1}` : '—'
+    loc.textContent = diag.file
+      ? `${diag.file}:${diag.line || 1}:${diag.col || 1}`
+      : (diag.line ? `${diag.line}:${diag.col || 1}` : '—')
+    loc.title = loc.textContent
     const code = document.createElement('span')
     code.className = 'diag-code'
     code.textContent = diag.code
@@ -368,10 +629,17 @@ function renderDiagnostics(diagnostics) {
     message.textContent = diag.message
     item.append(loc, code, message)
     if (diag.line) {
-      item.addEventListener('click', () => jumpTo(diag.line, diag.col || 1))
+      item.addEventListener('click', () => openDiagnostic(diag))
     }
     els.diagnostics.appendChild(item)
   }
+}
+
+function openDiagnostic(diag) {
+  if (diag.file && diag.file !== state.active && state.files.has(diag.file)) {
+    openFile(diag.file)
+  }
+  if (diag.line) jumpTo(diag.line, diag.col || 1)
 }
 
 function jumpTo(line, col) {
@@ -397,10 +665,34 @@ function chipList(ports) {
   }).join('')}</span>`
 }
 
+function moduleListHtml(modules) {
+  if (!modules || !modules.length) return '<span class="muted">无</span>'
+  return `<span class="chips">${modules.map((module) => {
+    const file = module.file
+      ? ` <span class="muted">${escapeHtml(module.file)}</span>`
+      : ''
+    return `<span class="chip">${escapeHtml(module.name)}${file}</span>`
+  }).join('')}</span>`
+}
+
+function renderTopModules(modules) {
+  if (!els.topModules) return
+  els.topModules.innerHTML = ''
+  for (const module of modules || []) {
+    const option = document.createElement('option')
+    option.value = module.name
+    if (module.file) option.label = module.file
+    els.topModules.appendChild(option)
+  }
+}
+
 function renderStats(stats, physicalInfo) {
   if (!stats) return
+  renderTopModules(stats.modules)
   const rows = [
     ['模块', `<code>${escapeHtml(stats.module || '—')}</code>`],
+    ['工程', `${stats.files || 0} 个文件 / ${(stats.modules || []).length} 个模块`],
+    ['模块表', moduleListHtml(stats.modules)],
     ['信号 / 位级门', `${stats.signals} / ${stats.bitGates}`],
     ['DFF', String(stats.dffs)],
     ['NAND 门', stats.nandGates == null ? '—' : String(stats.nandGates)],
@@ -464,8 +756,9 @@ function renderIo(stats) {
   els.eval.disabled = sequential
   els.evalZero.disabled = sequential
   els.ioNote.textContent = sequential
-    ? '时序设计暂不支持组合求值；M5-b 会增加逐拍波形与时钟激励。'
+    ? '时序设计请用「波形」标签页，逐拍给激励并查看输出。'
     : '输入值按端口宽度解释，bit 0 在最低位。'
+  renderWaveStimulus(inputs)
 }
 
 function readIoInputs() {
@@ -493,8 +786,7 @@ async function evalIo() {
   els.ioNote.textContent = '求值中…'
   try {
     const result = await api('/api/eval', {
-      source: els.code.value,
-      top: topName(),
+      ...projectPayload(),
       inputs: readIoInputs(),
     })
     renderDiagnostics(result.diags || [])
@@ -783,6 +1075,727 @@ function drawPreview() {
   }
 }
 
+/* ── 波形面板 ───────────────────────────────────────────── */
+
+function renderWaveStimulus(inputs) {
+  if (!els.waveStimulus) return
+  const ports = (inputs || []).filter(
+    (port) => port.name !== 'clk' && port.name !== 'clock',
+  )
+  const signature = ports.map((port) => `${port.name}:${port.width}`).join('|')
+  if (signature === state.waveSignature) return
+  state.waveSignature = signature
+  els.waveStimulus.innerHTML = ''
+  if (!ports.length) {
+    els.waveStimulus.innerHTML = '<p class="muted">当前设计没有可驱动的输入端口。</p>'
+    return
+  }
+  for (const port of ports) {
+    const row = document.createElement('div')
+    row.className = 'wave-stim-row'
+    const label = document.createElement('label')
+    label.textContent =
+      port.width > 1 ? `${port.name}[${port.width - 1}:0]` : port.name
+    label.title = label.textContent
+    const input = document.createElement('input')
+    input.dataset.name = port.name
+    input.spellcheck = false
+    input.placeholder = '0,1,0,1 …'
+    input.value = defaultWaveValues(port.name, port.width)
+    row.append(label, input)
+    els.waveStimulus.appendChild(row)
+  }
+}
+
+function waveTicks() {
+  const raw = Number(els.waveTicks.value) || 8
+  return Math.min(256, Math.max(1, Math.trunc(raw)))
+}
+
+function defaultWaveValues(name, width) {
+  const ticks = waveTicks()
+  const values = Array(ticks).fill(0)
+  if (/^(rst|reset)_n$/i.test(name)) {
+    for (let i = 1; i < ticks; i++) values[i] = 1
+  }
+  if (width > 1) return values.join(',')
+  return values.join(',')
+}
+
+function parseStimulusToken(token) {
+  const text = token.trim()
+  if (!text) return null
+  if (/^0b[01]+$/i.test(text)) return parseInt(text.slice(2), 2)
+  if (/^0x[0-9a-f]+$/i.test(text)) return parseInt(text.slice(2), 16)
+  const value = Number(text)
+  return Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0
+}
+
+function readWaveStimulus() {
+  const values = {}
+  if (!els.waveStimulus) return values
+  els.waveStimulus.querySelectorAll('input[data-name]').forEach((input) => {
+    values[input.dataset.name] = input.value
+      .split(/[\s,]+/)
+      .map(parseStimulusToken)
+      .filter((value) => value !== null)
+  })
+  return values
+}
+
+function zeroWave() {
+  if (!els.waveStimulus) return
+  els.waveStimulus.querySelectorAll('input[data-name]').forEach((input) => {
+    input.value = '0'
+  })
+}
+
+async function runWave() {
+  if (state.busy) return
+  if (!state.lastStats) {
+    toast('先编译一次再运行波形')
+    return
+  }
+  setBusy(true, '波形仿真中…')
+  try {
+    const ticks = waveTicks()
+    els.waveTicks.value = String(ticks)
+    const result = await api('/api/wave', {
+      ...projectPayload(),
+      ticks,
+      stimulus: readWaveStimulus(),
+    })
+    renderDiagnostics(result.diags || [])
+    renderStats(result.stats)
+    renderWaveStimulus(result.stats && result.stats.inputs)
+    if (!result.ok) {
+      setStatus('err', '波形仿真失败')
+      switchTab('diag')
+      els.waveNote.textContent = '波形仿真失败，请查看诊断。'
+      return
+    }
+    state.lastWave = result
+    drawWave(result)
+    switchTab('wave')
+    const elapsed = result.elapsedMs ?? 0
+    els.waveNote.textContent =
+      `${result.sequential ? '时序' : '组合'} · ${(result.ticks || []).length} 拍` +
+      (result.clock ? ` · 时钟 ${result.clock} 自动翻转` : '') +
+      ` · ${elapsed} ms`
+    setStatus('ok', '波形完成')
+  } catch (error) {
+    setStatus('err', '请求失败')
+    toast(error.message)
+  } finally {
+    setBusy(false)
+  }
+}
+
+function drawWave(result) {
+  const canvas = els.waveCanvas
+  if (!canvas) return
+  const ctx = canvas.getContext('2d')
+  const W = canvas.width
+  const H = canvas.height
+  ctx.clearRect(0, 0, W, H)
+  const ticks = result.ticks || []
+  const rows = []
+  for (const port of result.inputs || []) {
+    rows.push({ name: port.name, width: port.width, kind: 'in' })
+  }
+  for (const port of result.outputs || []) {
+    rows.push({ name: port.name, width: port.width, kind: 'out' })
+  }
+  if (!ticks.length || !rows.length) {
+    ctx.fillStyle = '#7d8b9f'
+    ctx.font = '12px "Segoe UI", "Microsoft YaHei", sans-serif'
+    ctx.fillText('没有可绘制的波形。', 16, 32)
+    return
+  }
+
+  const left = 82
+  const top = 16
+  const right = 12
+  const bottom = 12
+  const plotW = W - left - right
+  const rowH = Math.max(18, (H - top - bottom) / rows.length)
+  const step = plotW / ticks.length
+
+  ctx.strokeStyle = 'rgba(255, 255, 255, .07)'
+  ctx.lineWidth = 1
+  for (let i = 0; i <= ticks.length; i++) {
+    const x = left + i * step
+    ctx.beginPath()
+    ctx.moveTo(x, top)
+    ctx.lineTo(x, H - bottom)
+    ctx.stroke()
+  }
+
+  rows.forEach((row, index) => {
+    const y0 = top + index * rowH
+    const high = y0 + 4
+    const low = y0 + rowH - 4
+    const mid = (high + low) / 2
+    const color = row.kind === 'in' ? '#58a6ff' : '#3fb950'
+
+    ctx.fillStyle = color
+    ctx.font = '11px ui-monospace, Consolas, monospace'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(row.name.length > 10 ? row.name.slice(0, 10) : row.name, 6, mid)
+
+    const values = ticks.map((frame) => {
+      const bucket = row.kind === 'in' ? frame.inputs : frame.outputs
+      const entry = bucket && bucket[row.name]
+      return entry ? entry.value : 0
+    })
+
+    ctx.strokeStyle = color
+    ctx.lineWidth = 2
+    ctx.beginPath()
+    if (row.width <= 1) {
+      values.forEach((value, i) => {
+        const x1 = left + i * step
+        const x2 = x1 + step
+        const y = value ? high : low
+        if (i === 0) ctx.moveTo(x1, y)
+        else ctx.lineTo(x1, y)
+        ctx.lineTo(x2, y)
+      })
+    } else {
+      const max = Math.max(1, Math.pow(2, Math.min(row.width, 16)) - 1)
+      values.forEach((value, i) => {
+        const x1 = left + i * step
+        const x2 = x1 + step
+        const y = low - (Math.min(value, max) / max) * (low - high)
+        if (i === 0) ctx.moveTo(x1, y)
+        else ctx.lineTo(x1, y)
+        ctx.lineTo(x2, y)
+      })
+    }
+    ctx.stroke()
+
+    if (row.width > 1 && step >= 22) {
+      ctx.fillStyle = '#8b98ab'
+      ctx.font = '9px ui-monospace, Consolas, monospace'
+      values.forEach((value, i) => {
+        ctx.fillText(value.toString(16), left + i * step + 3, high + 6)
+      })
+    }
+
+    ctx.strokeStyle = 'rgba(255, 255, 255, .045)'
+    ctx.lineWidth = 1
+    ctx.beginPath()
+    ctx.moveTo(0, y0 + rowH)
+    ctx.lineTo(W, y0 + rowH)
+    ctx.stroke()
+  })
+}
+
+/* ── 积木编辑器 ─────────────────────────────────────────── */
+
+const BLOCK_TYPES = {
+  input: { label: '输入', inputs: 0, outputs: 1 },
+  output: { label: '输出', inputs: 1, outputs: 0 },
+  and: { label: 'AND', inputs: 2, outputs: 1 },
+  or: { label: 'OR', inputs: 2, outputs: 1 },
+  xor: { label: 'XOR', inputs: 2, outputs: 1 },
+  not: { label: 'NOT', inputs: 1, outputs: 1 },
+}
+
+const BLOCK_STORE = 'redforge.blocks.v1'
+
+const blockState = {
+  blocks: [],
+  seq: 1,
+  pending: null,
+  drag: null,
+}
+
+function blockById(id) {
+  return blockState.blocks.find((block) => block.id === id) || null
+}
+
+function nextBlockName(type) {
+  const prefix = type === 'input' ? 'in' : 'out'
+  const used = new Set(blockState.blocks.map((block) => block.name))
+  let n = 1
+  while (used.has(`${prefix}${n}`)) n++
+  return `${prefix}${n}`
+}
+
+function loadBlocks() {
+  try {
+    const raw = localStorage.getItem(BLOCK_STORE)
+    if (!raw) return
+    const data = JSON.parse(raw)
+    if (!data || !Array.isArray(data.blocks)) return
+    blockState.blocks = data.blocks
+      .filter((block) => block && typeof block.id === 'string' && BLOCK_TYPES[block.type])
+      .map((block) => {
+        const arity = BLOCK_TYPES[block.type].inputs
+        const inputs = Array.isArray(block.inputs) ? block.inputs.slice(0, arity) : []
+        while (inputs.length < arity) inputs.push(null)
+        return {
+          id: block.id,
+          type: block.type,
+          x: Number(block.x) || 0,
+          y: Number(block.y) || 0,
+          name: typeof block.name === 'string' ? block.name : '',
+          inputs,
+        }
+      })
+    blockState.seq = Number(data.seq) || blockState.blocks.length + 1
+  } catch {
+    blockState.blocks = []
+  }
+}
+
+function saveBlocks() {
+  try {
+    localStorage.setItem(
+      BLOCK_STORE,
+      JSON.stringify({ blocks: blockState.blocks, seq: blockState.seq }),
+    )
+  } catch {
+    /* localStorage 被禁用时忽略，积木仍可在当前页面使用 */
+  }
+}
+
+function updateBlockHint(text) {
+  if (els.blockHint) els.blockHint.textContent = text
+}
+
+function addBlock(type) {
+  const def = BLOCK_TYPES[type]
+  if (!def) return
+  const count = blockState.blocks.length
+  const block = {
+    id: `b${blockState.seq++}`,
+    type,
+    x: 40 + (count % 6) * 190,
+    y: 40 + Math.floor(count / 6) * 140,
+    name: type === 'input' || type === 'output' ? nextBlockName(type) : '',
+    inputs: Array(def.inputs).fill(null),
+  }
+  blockState.blocks.push(block)
+  blockState.pending = null
+  saveBlocks()
+  renderBlocks()
+  updateBlockHint(`已添加 ${def.label}。拖动标题移动，点输出口再点输入口连线。`)
+}
+
+function renderBlocks() {
+  if (!els.blockCanvas) return
+  els.blockCanvas.querySelectorAll('.block').forEach((el) => el.remove())
+  if (els.blockEmpty) els.blockEmpty.hidden = blockState.blocks.length > 0
+  for (const block of blockState.blocks) {
+    els.blockCanvas.appendChild(blockElement(block))
+  }
+  drawBlockWires()
+}
+
+function blockElement(block) {
+  const def = BLOCK_TYPES[block.type]
+  const el = document.createElement('div')
+  el.className = `block block-type-${block.type}`
+  el.dataset.id = block.id
+  el.style.left = `${block.x}px`
+  el.style.top = `${block.y}px`
+
+  const title = document.createElement('div')
+  title.className = 'block-title'
+  title.title = '拖动移动；双击输入/输出积木可改名'
+  const name = document.createElement('span')
+  name.className = 'block-name'
+  name.textContent = def.label + (block.name ? ` · ${block.name}` : '')
+  title.appendChild(name)
+
+  const del = document.createElement('button')
+  del.type = 'button'
+  del.className = 'block-del'
+  del.textContent = '×'
+  del.title = '删除积木'
+  del.addEventListener('pointerdown', (event) => event.stopPropagation())
+  del.addEventListener('click', (event) => {
+    event.stopPropagation()
+    removeBlock(block.id)
+  })
+  title.appendChild(del)
+
+  title.addEventListener('pointerdown', (event) => startBlockDrag(event, block))
+  title.addEventListener('dblclick', () => renameBlock(block))
+  el.appendChild(title)
+
+  const ports = document.createElement('div')
+  ports.className = 'block-ports'
+
+  const ins = document.createElement('div')
+  ins.className = 'ports-in'
+  for (let i = 0; i < def.inputs; i++) {
+    const port = document.createElement('div')
+    port.className = 'port in'
+    port.dataset.role = 'in'
+    port.dataset.index = String(i)
+    const dot = document.createElement('span')
+    dot.className = 'dot'
+    const label = document.createElement('span')
+    label.textContent = def.inputs === 1 ? 'IN' : (i === 0 ? 'A' : 'B')
+    port.append(dot, label)
+    const source = blockById(block.inputs[i])
+    port.title = source ? `来自 ${source.name || BLOCK_TYPES[source.type].label}` : '未连接'
+    port.addEventListener('click', (event) => {
+      event.stopPropagation()
+      connectInput(block.id, i)
+    })
+    ins.appendChild(port)
+  }
+  ports.appendChild(ins)
+
+  const outs = document.createElement('div')
+  outs.className = 'ports-out'
+  if (def.outputs) {
+    const port = document.createElement('div')
+    port.className = `port out${blockState.pending === block.id ? ' pending' : ''}`
+    port.dataset.role = 'out'
+    const label = document.createElement('span')
+    label.textContent = 'OUT'
+    const dot = document.createElement('span')
+    dot.className = 'dot'
+    port.append(label, dot)
+    port.title = '点击后，再点目标输入口连线'
+    port.addEventListener('click', (event) => {
+      event.stopPropagation()
+      togglePending(block.id)
+    })
+    outs.appendChild(port)
+  }
+  ports.appendChild(outs)
+  el.appendChild(ports)
+  return el
+}
+
+function startBlockDrag(event, block) {
+  if (event.button !== 0) return
+  event.preventDefault()
+  blockState.drag = {
+    id: block.id,
+    startX: event.clientX,
+    startY: event.clientY,
+    originX: block.x,
+    originY: block.y,
+  }
+}
+
+function onBlockPointerMove(event) {
+  const drag = blockState.drag
+  if (!drag) return
+  const block = blockById(drag.id)
+  if (!block) return
+  block.x = Math.max(0, drag.originX + event.clientX - drag.startX)
+  block.y = Math.max(0, drag.originY + event.clientY - drag.startY)
+  const el = els.blockCanvas.querySelector(`.block[data-id="${block.id}"]`)
+  if (el) {
+    el.style.left = `${block.x}px`
+    el.style.top = `${block.y}px`
+  }
+  drawBlockWires()
+}
+
+function onBlockPointerUp() {
+  if (!blockState.drag) return
+  blockState.drag = null
+  saveBlocks()
+}
+
+function removeBlock(id) {
+  blockState.blocks = blockState.blocks.filter((block) => block.id !== id)
+  for (const block of blockState.blocks) {
+    block.inputs = block.inputs.map((src) => (src === id ? null : src))
+  }
+  if (blockState.pending === id) blockState.pending = null
+  saveBlocks()
+  renderBlocks()
+  updateBlockHint('已删除积木。')
+}
+
+function renameBlock(block) {
+  if (block.type !== 'input' && block.type !== 'output') {
+    updateBlockHint('只有输入/输出积木需要改名。')
+    return
+  }
+  const value = window.prompt('端口名（字母、数字、下划线）', block.name)
+  if (!value) return
+  const name = value
+    .trim()
+    .replace(/[^A-Za-z0-9_]/g, '_')
+    .replace(/^([^A-Za-z_])/, 'p_$1')
+  if (!name) return
+  if (blockState.blocks.some((other) => other.id !== block.id && other.name === name)) {
+    updateBlockHint(`端口名 ${name} 已被占用。`)
+    return
+  }
+  block.name = name
+  saveBlocks()
+  renderBlocks()
+}
+
+function togglePending(id) {
+  blockState.pending = blockState.pending === id ? null : id
+  updatePendingClass()
+  updateBlockHint(
+    blockState.pending
+      ? '已选中输出口，点目标输入口完成连线。'
+      : '已取消连线。',
+  )
+}
+
+function updatePendingClass() {
+  if (!els.blockCanvas) return
+  els.blockCanvas.querySelectorAll('.port.out').forEach((port) => {
+    const block = port.closest('.block')
+    port.classList.toggle(
+      'pending',
+      !!block && block.dataset.id === blockState.pending,
+    )
+  })
+}
+
+function connectInput(id, index) {
+  if (!blockState.pending) {
+    updateBlockHint('先点一个输出口，再点输入口。')
+    return
+  }
+  if (blockState.pending === id) {
+    updateBlockHint('不能把积木的输出接到自己的输入。')
+    return
+  }
+  const source = blockById(blockState.pending)
+  const target = blockById(id)
+  if (!source || !target) return
+  if (source.type === 'output') {
+    updateBlockHint('输出积木没有输出口。')
+    return
+  }
+  target.inputs[index] = source.id
+  blockState.pending = null
+  saveBlocks()
+  renderBlocks()
+  updateBlockHint('已连线。')
+}
+
+function outPortEl(id) {
+  return els.blockCanvas.querySelector(`.block[data-id="${id}"] .port.out .dot`)
+}
+
+function inPortEl(id, index) {
+  return els.blockCanvas.querySelector(
+    `.block[data-id="${id}"] .port.in[data-index="${index}"] .dot`,
+  )
+}
+
+function portPoint(el) {
+  const rect = el.getBoundingClientRect()
+  const canvas = els.blockCanvas
+  const crect = canvas.getBoundingClientRect()
+  return {
+    x: rect.left - crect.left + canvas.scrollLeft + rect.width / 2,
+    y: rect.top - crect.top + canvas.scrollTop + rect.height / 2,
+  }
+}
+
+function drawBlockWires() {
+  if (!els.blockWires || !els.blockCanvas) return
+  const canvas = els.blockCanvas
+  els.blockWires.setAttribute('width', String(Math.max(canvas.scrollWidth, 1200)))
+  els.blockWires.setAttribute('height', String(Math.max(canvas.scrollHeight, 800)))
+  els.blockWires.innerHTML = ''
+  for (const block of blockState.blocks) {
+    block.inputs.forEach((src, index) => {
+      if (!src) return
+      const fromEl = outPortEl(src)
+      const toEl = inPortEl(block.id, index)
+      if (!fromEl || !toEl) return
+      const from = portPoint(fromEl)
+      const to = portPoint(toEl)
+      const dx = Math.max(40, Math.abs(to.x - from.x) * 0.5)
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+      path.setAttribute(
+        'd',
+        `M ${from.x} ${from.y} C ${from.x + dx} ${from.y}, ${to.x - dx} ${to.y}, ${to.x} ${to.y}`,
+      )
+      els.blockWires.appendChild(path)
+    })
+  }
+}
+
+function generateBlockCode(moduleName = 'blocks_top') {
+  const inputs = blockState.blocks.filter((block) => block.type === 'input')
+  const outputs = blockState.blocks.filter((block) => block.type === 'output')
+  const gates = blockState.blocks.filter(
+    (block) => block.type !== 'input' && block.type !== 'output',
+  )
+  if (!inputs.length) throw new Error('至少需要一个输入积木')
+  if (!outputs.length) throw new Error('至少需要一个输出积木')
+
+  const used = new Set()
+  const nameOf = new Map()
+  const unique = (raw, fallback) => {
+    let base = (raw || fallback)
+      .replace(/[^A-Za-z0-9_]/g, '_')
+      .replace(/^([^A-Za-z_])/, 'n_$1')
+    if (!base) base = fallback
+    let name = base
+    let n = 2
+    while (used.has(name)) name = `${base}_${n++}`
+    used.add(name)
+    return name
+  }
+
+  for (const block of inputs) {
+    block.name = unique(block.name, 'in')
+    nameOf.set(block.id, block.name)
+  }
+  let gateIndex = 1
+  for (const block of gates) {
+    nameOf.set(block.id, unique(`g${gateIndex++}`, 'g'))
+  }
+  for (const block of outputs) {
+    block.name = unique(block.name, 'out')
+    nameOf.set(block.id, block.name)
+  }
+
+  for (const block of [...gates, ...outputs]) {
+    block.inputs.forEach((src, index) => {
+      if (!src) {
+        const label = BLOCK_TYPES[block.type].label
+        throw new Error(`${label} 积木的第 ${index + 1} 个输入没有连线`)
+      }
+      if (!nameOf.has(src)) throw new Error('连线指向了已删除的积木')
+    })
+  }
+
+  const order = []
+  const status = new Map()
+  const visit = (block) => {
+    if (!block || block.type === 'input') return
+    const state = status.get(block.id)
+    if (state === 'done') return
+    if (state === 'visiting') throw new Error('积木连线形成了环，无法生成代码')
+    status.set(block.id, 'visiting')
+    for (const src of block.inputs) visit(blockById(src))
+    status.set(block.id, 'done')
+    order.push(block)
+  }
+  for (const block of [...gates, ...outputs]) visit(block)
+
+  const lines = []
+  for (const block of order) {
+    const target = nameOf.get(block.id)
+    if (block.type === 'output') {
+      lines.push(`  assign ${target} = ${nameOf.get(block.inputs[0])};`)
+      continue
+    }
+    const a = nameOf.get(block.inputs[0])
+    if (block.type === 'not') {
+      lines.push(`  assign ${target} = ~${a};`)
+    } else {
+      const b = nameOf.get(block.inputs[1])
+      const op = block.type === 'and' ? '&' : block.type === 'or' ? '|' : '^'
+      lines.push(`  assign ${target} = (${a} ${op} ${b});`)
+    }
+  }
+
+  const decls = [
+    ...inputs.map((block) => `  input  ${nameOf.get(block.id)},`),
+    ...outputs.map(
+      (block, i) =>
+        `  output ${nameOf.get(block.id)}${i === outputs.length - 1 ? '' : ','}`,
+    ),
+  ]
+  const wires = gates.map((block) => `  wire ${nameOf.get(block.id)};`)
+  const header = `// 由 Studio 积木编辑器生成\nmodule ${moduleName} (\n${decls.join('\n')}\n) {`
+  const wireBlock = wires.length ? `\n${wires.join('\n')}\n` : ''
+  return `${header}${wireBlock}\n${lines.join('\n')}\n}\n`
+}
+
+function uniqueProjectPath(base) {
+  let path = base
+  let n = 2
+  while (state.files.has(path)) {
+    path = base.replace(/\.rf$/i, `_${n}.rf`)
+    n++
+  }
+  return path
+}
+
+function projectModuleNames() {
+  const names = new Set()
+  for (const file of state.files.values()) {
+    for (const match of file.source.matchAll(/\bmodule\s+([A-Za-z_][A-Za-z0-9_]*)/g)) {
+      names.add(match[1])
+    }
+  }
+  return names
+}
+
+function nextModuleName(base) {
+  const used = projectModuleNames()
+  let name = base || 'blocks_top'
+  let n = 2
+  while (used.has(name)) name = `${base}_${n++}`
+  return name
+}
+
+function insertBlockCode() {
+  try {
+    const path = uniqueProjectPath('examples/blocks_top.rf')
+    const stem = path.split('/').pop().replace(/\.rf$/i, '')
+    const moduleName = nextModuleName(stem)
+    const code = generateBlockCode(moduleName)
+    saveBlocks()
+    state.files.set(path, { source: code, dirty: true })
+    openFile(path)
+    markDirty()
+    els.topName.value = moduleName
+    closeBlockEditor()
+    toast(`已生成 ${path}（顶层 ${moduleName}），按 Ctrl+S 写入磁盘`)
+    compile()
+  } catch (error) {
+    updateBlockHint(error.message)
+    toast(error.message)
+  }
+}
+
+function openBlockEditor() {
+  if (!els.blockOverlay) return
+  els.blockOverlay.hidden = false
+  renderBlocks()
+  updateBlockHint(
+    blockState.blocks.length
+      ? '拖动标题移动积木；点输出口再点输入口连线。'
+      : '从左侧添加积木开始。',
+  )
+  requestAnimationFrame(drawBlockWires)
+}
+
+function closeBlockEditor() {
+  if (!els.blockOverlay) return
+  els.blockOverlay.hidden = true
+  blockState.pending = null
+  blockState.drag = null
+  saveBlocks()
+}
+
+function clearBlocks() {
+  if (!blockState.blocks.length) return
+  if (!window.confirm('清空所有积木？')) return
+  blockState.blocks = []
+  blockState.pending = null
+  saveBlocks()
+  renderBlocks()
+  updateBlockHint('已清空。')
+}
+
 function switchTab(name) {
   document.querySelectorAll('.tabs button').forEach((button) => {
     button.classList.toggle('active', button.dataset.tab === name)
@@ -798,6 +1811,9 @@ function switchTab(name) {
       (output) => output.name === 'seg' && output.width === 7,
     )
     if (seg) requestAnimationFrame(() => drawSeg(seg.bits))
+  }
+  if (name === 'wave' && state.lastWave) {
+    requestAnimationFrame(() => drawWave(state.lastWave))
   }
 }
 
@@ -856,8 +1872,35 @@ function bind() {
 
   els.compile.addEventListener('click', compile)
   els.physical.addEventListener('click', physical)
-  els.save.addEventListener('click', save)
+  els.save.addEventListener('click', () => save(false))
+  els.saveAs.addEventListener('click', () => save(true))
+  els.refresh.addEventListener('click', () => {
+    refreshProject().catch((error) => toast(error.message))
+  })
+  els.newFile.addEventListener('click', newProjectFile)
+  els.blocksBtn.addEventListener('click', openBlockEditor)
+  els.blocksClose.addEventListener('click', closeBlockEditor)
+  els.blocksCode.addEventListener('click', insertBlockCode)
+  els.blocksClear.addEventListener('click', clearBlocks)
+  document.querySelectorAll('[data-block]').forEach((button) => {
+    button.addEventListener('click', () => addBlock(button.dataset.block))
+  })
+  els.blockCanvas.addEventListener('click', (event) => {
+    if (event.target === els.blockCanvas || event.target === els.blockWires) {
+      blockState.pending = null
+      updatePendingClass()
+    }
+  })
+  document.addEventListener('pointermove', onBlockPointerMove)
+  document.addEventListener('pointerup', onBlockPointerUp)
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && els.blockOverlay && !els.blockOverlay.hidden) {
+      closeBlockEditor()
+    }
+  })
   els.eval.addEventListener('click', evalIo)
+  els.waveRun.addEventListener('click', runWave)
+  els.waveZero.addEventListener('click', zeroWave)
   els.evalZero.addEventListener('click', () => {
     zeroIoInputs()
     evalIo()
@@ -873,6 +1916,12 @@ function bind() {
   els.canvasWrap.addEventListener('scroll', () => {})
   window.addEventListener('resize', () => {
     if (els.zoom.value === 'fit' && state.size[0]) drawPreview()
+    if (els.blockOverlay && !els.blockOverlay.hidden) drawBlockWires()
+  })
+  window.addEventListener('beforeunload', (event) => {
+    if (!anyDirty()) return
+    event.preventDefault()
+    event.returnValue = ''
   })
 
   document.querySelectorAll('.tabs button').forEach((button) => {
@@ -881,16 +1930,20 @@ function bind() {
 }
 
 async function init() {
+  loadBlocks()
   bind()
   initLearn()
-  setSource(STARTER, '未命名.rf')
+  try {
+    await refreshProject()
+  } catch (error) {
+    toast(`加载工程失败：${error.message}`)
+  }
   try {
     await refreshExamples()
-    const start = state.examples.includes('xor1') ? 'xor1' : state.examples[0]
-    if (start) await loadExample(start)
   } catch (error) {
     toast(`加载示例失败：${error.message}`)
   }
+  if (!state.active) setSource(STARTER, 'untitled.rf')
   await compile()
 }
 

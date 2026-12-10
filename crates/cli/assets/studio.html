@@ -19,36 +19,51 @@
       <span id="status" class="status idle">就绪</span>
       <button id="btn-compile" class="primary" title="Ctrl+Enter">编译 <kbd>Ctrl↵</kbd></button>
       <button id="btn-physical" title="真实布局布线并导出 .schem">物理构建</button>
+      <button id="btn-blocks" title="用积木拼电路并生成代码">积木</button>
     </div>
   </header>
 
   <main class="workspace">
     <aside class="sidebar">
       <section class="side-section">
+        <h2>工程文件</h2>
+        <ul id="project-files" class="example-list project-list"><li class="muted">加载中…</li></ul>
+        <div class="side-actions">
+          <button id="btn-refresh" class="small">刷新</button>
+          <button id="btn-new" class="small">新建 .rf</button>
+        </div>
+        <p id="project-root" class="side-note"></p>
+      </section>
+
+      <section class="side-section">
         <h2>示例</h2>
         <ul id="examples" class="example-list"><li class="muted">加载中…</li></ul>
       </section>
 
       <section class="side-section">
-        <h2>文件</h2>
-        <label class="field">保存名
-          <input id="save-name" placeholder="my_design" autocomplete="off">
+        <h2>保存</h2>
+        <label class="field">路径
+          <input id="save-name" placeholder="examples/my_design.rf" autocomplete="off">
         </label>
-        <button id="btn-save" class="wide">保存到 examples/</button>
+        <button id="btn-save" class="wide">保存当前文件 <kbd>Ctrl S</kbd></button>
+        <button id="btn-save-as" class="wide secondary">另存为上面的路径</button>
         <label class="field">顶层模块
-          <input id="top-name" placeholder="可选" autocomplete="off">
+          <input id="top-name" placeholder="自动（第一个模块）" list="top-modules" autocomplete="off">
+          <datalist id="top-modules"></datalist>
         </label>
       </section>
 
       <section class="side-section hint">
         <h2>提示</h2>
-        <p><kbd>Ctrl</kbd> + <kbd>Enter</kbd> 编译</p>
+        <p><kbd>Ctrl</kbd> + <kbd>Enter</kbd> 编译整个工程</p>
+        <p>诊断会标出文件和行号，点击即可跳到对应文件。</p>
         <p>物理构建会真实布局布线，复杂电路需要数秒到数分钟。</p>
         <p>产物写入项目下的 <code>redforge-out/</code>。</p>
       </section>
     </aside>
 
     <section class="editor-pane">
+      <div id="file-tabs" class="file-tabs"></div>
       <div class="editor-head">
         <span id="file-label">未命名.rf</span>
         <span id="dirty" class="dirty" hidden>● 已修改</span>
@@ -71,6 +86,7 @@
         <button data-tab="diag" class="active">诊断</button>
         <button data-tab="stats">统计</button>
         <button data-tab="io">I/O</button>
+        <button data-tab="wave">波形</button>
         <button data-tab="learn">学习</button>
         <button data-tab="preview">布局</button>
       </nav>
@@ -119,6 +135,28 @@
           <div id="port-map" class="port-map">
             <p class="muted">物理构建后显示拉杆/灯坐标。</p>
           </div>
+        </section>
+      </div>
+
+      <div id="tab-wave" class="tab-panel wave-panel">
+        <section class="io-section">
+          <h3>逐拍激励 <span class="muted">时钟自动翻转</span></h3>
+          <p class="learn-hint">每行用逗号分隔每拍的输入值，例如 <code>0,1,1,0</code>。数组短于拍数时沿用最后一个值。</p>
+          <div class="wave-tools">
+            <label class="field">拍数
+              <input id="wave-ticks" type="number" min="1" max="256" value="8">
+            </label>
+            <button id="btn-wave-run" class="small primary">运行波形</button>
+            <button id="btn-wave-zero" class="small">清零</button>
+          </div>
+          <div id="wave-stimulus" class="wave-stimulus">
+            <p class="muted">编译后显示输入端口。</p>
+          </div>
+          <p id="wave-note" class="muted"></p>
+        </section>
+        <section class="io-section">
+          <h3>波形</h3>
+          <canvas id="wave-canvas" width="640" height="260"></canvas>
         </section>
       </div>
 
@@ -204,6 +242,42 @@
       </div>
     </aside>
   </main>
+
+  <div id="block-overlay" class="block-overlay" hidden>
+    <header class="block-head">
+      <div>
+        <h2>积木编辑器</h2>
+        <p class="muted">点左侧积木添加；拖动标题移动；先点输出口，再点输入口连线。</p>
+      </div>
+      <div class="block-actions">
+        <button id="btn-blocks-clear" class="small">清空</button>
+        <button id="btn-blocks-code" class="primary small">生成代码</button>
+        <button id="btn-blocks-close" class="small">关闭</button>
+      </div>
+    </header>
+    <div class="block-body">
+      <aside class="block-palette">
+        <h3>输入 / 输出</h3>
+        <button data-block="input">输入端口</button>
+        <button data-block="output">输出端口</button>
+        <h3>逻辑门</h3>
+        <button data-block="and">AND 与</button>
+        <button data-block="or">OR 或</button>
+        <button data-block="xor">XOR 异或</button>
+        <button data-block="not">NOT 非</button>
+        <p class="block-help">
+          双击输入/输出积木的标题可以改名。<br>
+          连线从输出口拖到输入口；同一个输出可以接多个输入。<br>
+          生成代码会新建一个 <code>examples/blocks_top.rf</code> 文件。
+        </p>
+        <p id="block-hint" class="muted"></p>
+      </aside>
+      <div id="block-canvas" class="block-canvas">
+        <svg id="block-wires" class="block-wires" width="1600" height="1000"></svg>
+        <p id="block-empty" class="block-empty">从左侧添加积木开始。</p>
+      </div>
+    </div>
+  </div>
 
   <div id="toast" class="toast" hidden></div>
   <script src="/studio.js"></script>

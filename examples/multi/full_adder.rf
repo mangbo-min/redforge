@@ -1,0 +1,18 @@
+// 多文件工程示例：用两个半加器拼出全加器。
+// `cell half_adder ...` 会调用另一个文件里的模块。
+module full_adder (
+  input  a,
+  input  b,
+  input  cin,
+  output sum,
+  output cout
+) {
+  wire s1;
+  wire c1;
+  wire c2;
+
+  cell half_adder h1(.a(a), .b(b), .sum(s1), .carry(c1));
+  cell half_adder h2(.a(s1), .b(cin), .sum(sum), .carry(c2));
+
+  assign cout = c1 | c2;
+}

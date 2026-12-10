@@ -1,0 +1,22 @@
+// 多文件工程示例：顶层 2 位行波进位加法器。
+//
+// CLI：
+//   redforge check  examples/multi --top ripple_add2
+//   redforge report examples/multi --top ripple_add2
+//   redforge physical examples/multi --top ripple_add2 -o ripple_add2.schem
+//
+// Studio：
+//   左侧「工程文件」会列出这三个文件；编译时会把它们合并成一个工程，
+//   诊断会标出具体文件与文件内行号，点击即可跳到对应文件。
+module ripple_add2 (
+  input  [1:0] a,
+  input  [1:0] b,
+  input        cin,
+  output [1:0] sum,
+  output       cout
+) {
+  wire c0;
+
+  cell full_adder f0(.a(a[0]), .b(b[0]), .cin(cin), .sum(sum[0]), .cout(c0));
+  cell full_adder f1(.a(a[1]), .b(b[1]), .cin(c0),  .sum(sum[1]), .cout(cout));
+}

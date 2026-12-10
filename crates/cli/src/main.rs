@@ -14,21 +14,21 @@ mod studio;
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
 use redforge_core::diag::Diag;
 use redforge_core::ir::Direction;
 use redforge_core::physical::build::{build as build_physical, lower_to_nand};
+use redforge_core::project::{self, FileMap, ProjectFile};
 use redforge_core::{
-    blast, compile_source, export_litematic, export_sponge, synthesize, synthesize_layout,
-    ExportOptions, Layout, Level, MappedDesign, Netlist,
+    blast, export_litematic, export_sponge, ExportOptions, Layout, Level, MappedDesign, Netlist,
 };
 
 struct Cli {
     cmd: String,
-    path: Option<String>,
+    paths: Vec<String>,
     top: Option<String>,
     out: Option<String>,
 }
@@ -47,32 +47,28 @@ fn main() -> ExitCode {
 
     let Cli {
         cmd,
-        path,
+        paths,
         top,
         out,
     } = parse_args(&args);
-    let path = match path {
-        Some(p) => p,
-        None => {
-            usage();
-            return ExitCode::from(2);
-        }
-    };
-
-    let src = match fs::read_to_string(&path) {
-        Ok(s) => s,
+    if paths.is_empty() {
+        usage();
+        return ExitCode::from(2);
+    }
+    let files = match load_project(&paths) {
+        Ok(files) => files,
         Err(e) => {
-            eprintln!("无法读取 {}: {}", path, e);
+            eprintln!("{e}");
             return ExitCode::from(2);
         }
     };
 
     let ok = match cmd.as_str() {
-        "ast" | "check" | "report" | "build" => run_frontend(&cmd, &path, &src, top.as_deref()),
-        "map" | "synth" => run_map(&path, &src, top.as_deref()),
-        "layout" | "place" => run_layout(&path, &src, top.as_deref()),
-        "export" => run_export(&path, &src, top.as_deref(), out.as_deref()),
-        "physical" | "phys" => run_physical(&path, &src, top.as_deref(), out.as_deref()),
+        "ast" | "check" | "report" | "build" => run_frontend(&cmd, &files, top.as_deref()),
+        "map" | "synth" => run_map(&files, top.as_deref()),
+        "layout" | "place" => run_layout(&files, top.as_deref()),
+        "export" => run_export(&files, top.as_deref(), out.as_deref()),
+        "physical" | "phys" => run_physical(&files, top.as_deref(), out.as_deref()),
         other => {
             eprintln!("未知命令 `{}`", other);
             usage();
@@ -88,9 +84,9 @@ fn main() -> ExitCode {
 }
 
 /// 前端三条命令：共用一次编译。
-fn run_frontend(cmd: &str, path: &str, src: &str, top: Option<&str>) -> bool {
-    let (modules, net, bag) = compile_source(src, top);
-    print_diags(path, &bag.items);
+fn run_frontend(cmd: &str, files: &[ProjectFile], top: Option<&str>) -> bool {
+    let (modules, net, bag, map) = project::compile(files, top);
+    print_diags(&map, &bag.items);
 
     match cmd {
         "ast" => {
@@ -119,9 +115,9 @@ fn run_frontend(cmd: &str, path: &str, src: &str, top: Option<&str>) -> bool {
 }
 
 /// 技术映射：编译 → 位级展开 → 单元映射，最后统一打印诊断。
-fn run_map(path: &str, src: &str, top: Option<&str>) -> bool {
-    let (net, design, mapped, bag) = synthesize(src, top);
-    print_diags(path, &bag.items);
+fn run_map(files: &[ProjectFile], top: Option<&str>) -> bool {
+    let (net, design, mapped, bag, map) = project::synthesize(files, top);
+    print_diags(&map, &bag.items);
 
     if bag.has_errors() {
         return false;
@@ -142,9 +138,9 @@ fn run_map(path: &str, src: &str, top: Option<&str>) -> bool {
 }
 
 /// 布局布线：编译 → 映射 → 布局，最后统一打印诊断。
-fn run_layout(path: &str, src: &str, top: Option<&str>) -> bool {
-    let (net, mapped, lay, bag) = synthesize_layout(src, top);
-    print_diags(path, &bag.items);
+fn run_layout(files: &[ProjectFile], top: Option<&str>) -> bool {
+    let (net, mapped, lay, bag, map) = project::synthesize_layout(files, top);
+    print_diags(&map, &bag.items);
 
     if bag.has_errors() {
         return false;
@@ -210,18 +206,16 @@ fn print_layout(lay: &Layout) {
 ///
 /// 输出格式由扩展名决定：`.schem` 走 Sponge Schematic v3，
 /// 其余（默认 `.litematic`）走 Litematica。
-fn run_export(path: &str, src: &str, top: Option<&str>, out: Option<&str>) -> bool {
-    let (net, mapped, lay, bag) = synthesize_layout(src, top);
-    print_diags(path, &bag.items);
+fn run_export(files: &[ProjectFile], top: Option<&str>, out: Option<&str>) -> bool {
+    let (net, mapped, lay, bag, map) = project::synthesize_layout(files, top);
+    print_diags(&map, &bag.items);
     if bag.has_errors() {
         return false;
     }
 
-    let out = out.map(PathBuf::from).unwrap_or_else(|| {
-        let mut p = PathBuf::from(path);
-        p.set_extension("litematic");
-        p
-    });
+    let out = out
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_out(files, &net, "litematic"));
     let sponge = out
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("schem"));
@@ -286,15 +280,14 @@ fn run_export(path: &str, src: &str, top: Option<&str>, out: Option<&str>) -> bo
 /// 与 `export` 的区别：`export` 输出的是「标准单元占位方块」的结构示意，
 /// 这里输出的是**可以直接放进 Minecraft 运行**的真实红石电路（红石线、
 /// 中继器、红石火把、拉杆、红石灯）。时序设计会被降级成 NAND 主从 DFF。
-fn run_physical(path: &str, src: &str, top: Option<&str>, out: Option<&str>) -> bool {
-    let (modules, net, mut bag) = compile_source(src, top);
-    print_diags(path, &bag.items);
+fn run_physical(files: &[ProjectFile], top: Option<&str>, out: Option<&str>) -> bool {
+    let (_, net, mut bag, map) = project::compile(files, top);
+    print_diags(&map, &bag.items);
     if bag.has_errors() {
         return false;
     }
-    let _ = modules;
     let design = blast(&net, &mut bag);
-    print_diags(path, &bag.items);
+    print_diags(&map, &bag.items);
     if bag.has_errors() {
         return false;
     }
@@ -406,18 +399,16 @@ fn run_physical(path: &str, src: &str, top: Option<&str>, out: Option<&str>) -> 
         return false;
     }
 
-    let out = out.map(PathBuf::from).unwrap_or_else(|| {
-        let mut p = PathBuf::from(path);
-        p.set_extension("schem");
-        p
-    });
+    let out = out
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_out(files, &net, "schem"));
     let mut opts = ExportOptions::new(format!("redforge_{}", net.name));
     opts.author = "RedForge".to_string();
     opts.description = format!(
         "RedForge 物理电路：{} NAND / {} 方块（由 {} 自动生成）",
         nand.gates.len(),
         blocks,
-        path
+        file_names(files)
     );
     // 固定时间戳，保证同一份 DSL 每次导出的字节完全一致。
     opts.time_millis = Some(0);
@@ -451,7 +442,7 @@ fn run_physical(path: &str, src: &str, top: Option<&str>, out: Option<&str>) -> 
     }
 }
 
-fn print_diags(path: &str, items: &[Diag]) {
+fn print_diags(map: &FileMap, items: &[Diag]) {
     for d in items {
         let level = match d.level {
             Level::Error => "error",
@@ -459,13 +450,94 @@ fn print_diags(path: &str, items: &[Diag]) {
         };
         match d.span {
             Some(s) if s.line > 0 => {
+                let (file, line, col) = match map.locate(s.line) {
+                    Some((name, local)) => (name.to_string(), local, s.col),
+                    None => ("<合并源码>".to_string(), s.line, s.col),
+                };
                 eprintln!(
                     "{}:{}:{}: {}[{}] {}",
-                    path, s.line, s.col, level, d.code, d.message
+                    file, line, col, level, d.code, d.message
                 )
             }
-            _ => eprintln!("{}: {}[{}] {}", path, level, d.code, d.message),
+            _ => eprintln!("<工程>: {}[{}] {}", level, d.code, d.message),
         }
+    }
+}
+
+fn load_project(paths: &[String]) -> Result<Vec<ProjectFile>, String> {
+    let mut files = Vec::new();
+    for raw in paths {
+        let path = PathBuf::from(raw);
+        let meta = fs::metadata(&path).map_err(|e| format!("无法读取 {}: {e}", path.display()))?;
+        if meta.is_dir() {
+            let mut found = Vec::new();
+            collect_rf(&path, &mut found, 0)?;
+            found.sort();
+            if found.is_empty() {
+                return Err(format!("目录 {} 下没有 .rf 文件", path.display()));
+            }
+            for file in found {
+                files.push(read_project_file(&file)?);
+            }
+        } else {
+            files.push(read_project_file(&path)?);
+        }
+    }
+    Ok(files)
+}
+
+fn read_project_file(path: &Path) -> Result<ProjectFile, String> {
+    let source =
+        fs::read_to_string(path).map_err(|e| format!("无法读取 {}: {e}", path.display()))?;
+    Ok(ProjectFile::new(
+        path.to_string_lossy().replace('\\', "/"),
+        source,
+    ))
+}
+
+fn collect_rf(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) -> Result<(), String> {
+    if depth > 6 {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir).map_err(|e| format!("无法读取目录 {}: {e}", dir.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.')
+            || matches!(name.as_ref(), "target" | "redforge-out" | "node_modules")
+        {
+            continue;
+        }
+        if path.is_dir() {
+            collect_rf(&path, out, depth + 1)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rf") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn default_out(files: &[ProjectFile], net: &Netlist, extension: &str) -> PathBuf {
+    if let [file] = files {
+        let mut path = PathBuf::from(&file.name);
+        path.set_extension(extension);
+        return path;
+    }
+    let stem = if net.name.is_empty() {
+        "design"
+    } else {
+        net.name.as_str()
+    };
+    PathBuf::from(format!("{stem}.{extension}"))
+}
+
+fn file_names(files: &[ProjectFile]) -> String {
+    let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
+    if names.len() <= 4 {
+        names.join(", ")
+    } else {
+        format!("{} 等 {} 个文件", names[..3].join(", "), names.len())
     }
 }
 
@@ -542,13 +614,15 @@ fn print_mapped_ports(mapped: &MappedDesign) {
 }
 
 fn parse_args(args: &[String]) -> Cli {
-    // 允许省略子命令：`redforge file.rf`
-    let (cmd, rest) = if args[0].ends_with(".rf") || args[0].ends_with(".dsl") {
-        ("report".to_string(), args)
-    } else {
-        (args[0].clone(), &args[1..])
-    };
-    let mut path = None;
+    // 允许省略子命令：`redforge file.rf`、`redforge 目录/`
+    let first = args[0].as_str();
+    let (cmd, rest) =
+        if first.ends_with(".rf") || first.ends_with(".dsl") || Path::new(first).is_dir() {
+            ("report".to_string(), args)
+        } else {
+            (args[0].clone(), &args[1..])
+        };
+    let mut paths = Vec::new();
     let mut top = None;
     let mut out = None;
     let mut i = 0;
@@ -563,14 +637,14 @@ fn parse_args(args: &[String]) -> Cli {
             i += 2;
             continue;
         }
-        if path.is_none() && !rest[i].starts_with('-') {
-            path = Some(rest[i].clone());
+        if !rest[i].starts_with('-') {
+            paths.push(rest[i].clone());
         }
         i += 1;
     }
     Cli {
         cmd,
-        path,
+        paths,
         top,
         out,
     }
@@ -581,15 +655,16 @@ fn usage() {
         "redforge — 红石 DSL 前端与技术映射\n\
          \n\
          用法:\n\
-         \x20 redforge check  <file.rf> [--top NAME]\n\
-         \x20 redforge report <file.rf> [--top NAME]\n\
-         \x20 redforge map    <file.rf> [--top NAME]\n\
-         \x20 redforge layout <file.rf> [--top NAME]\n\
-         \x20 redforge export <file.rf> [--top NAME] [-o OUT.(litematic|schem)]\n\
-         \x20 redforge physical <file.rf> [--top NAME] [-o OUT.schem]  真实红石电路\n\
+         \x20 redforge check  <file.rf... | dir> [--top NAME]\n\
+         \x20 redforge report <file.rf... | dir> [--top NAME]\n\
+         \x20 redforge map    <file.rf... | dir> [--top NAME]\n\
+         \x20 redforge layout <file.rf... | dir> [--top NAME]\n\
+         \x20 redforge export <file.rf... | dir> [--top NAME] [-o OUT.(litematic|schem)]\n\
+         \x20 redforge physical <file.rf... | dir> [--top NAME] [-o OUT.schem]  真实红石电路\n\
          \x20 redforge gui      [--port N] [--no-open] [--dir DIR]   图形工作台\n\
-         \x20 redforge ast    <file.rf>\n\
+         \x20 redforge ast    <file.rf... | dir>\n\
          \n\
+         多文件: 传入多个文件或一个目录，模块会合并成一个工程；用 --top 选择顶层模块。\n\
          退出码: 0 成功 / 1 存在错误 / 2 用法或读取失败"
     );
 }

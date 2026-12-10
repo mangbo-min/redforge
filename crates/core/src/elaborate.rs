@@ -43,7 +43,8 @@ impl<'a> Elaborator<'a> {
             },
             None => &modules[0],
         };
-        Ctx::new(self.bag).run(module)
+        let flat = crate::flatten::flatten(modules, module, self.bag);
+        Ctx::new(self.bag).run(&flat)
     }
 }
 

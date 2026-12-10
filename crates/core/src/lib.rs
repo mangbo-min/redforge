@@ -9,6 +9,7 @@ pub mod cells;
 pub mod diag;
 pub mod elaborate;
 pub mod export;
+pub mod flatten;
 pub mod ir;
 pub mod layout;
 pub mod lexer;
@@ -16,6 +17,8 @@ pub mod map;
 pub mod nbt;
 pub mod parser;
 pub mod physical;
+pub mod project;
+pub mod sim;
 
 pub use bitblast::{blast, BitDesign};
 pub use cells::{CellDef, CellKind, Library};
@@ -25,6 +28,7 @@ pub use export::{export_litematic, export_sponge, ExportError, ExportOptions};
 pub use ir::Netlist;
 pub use layout::{layout, Layout, Placement, Point};
 pub use map::{map, MappedDesign};
+pub use project::{FileMap, FileRange, ProjectFile};
 
 /// 一次性完成"源码 → 网表"，方便 CLI 与测试使用。
 pub fn compile_source(src: &str, top: Option<&str>) -> (Vec<ast::Module>, Netlist, DiagBag) {

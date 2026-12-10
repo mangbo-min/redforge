@@ -18,6 +18,10 @@
 
 我们要做的，就是用几行文字把这个“逻辑”写清楚，工具再把它变成真正的红石。
 
+完全不想写代码也可以：打开 Studio，点右上角「积木」，添加输入、输出和逻辑门，
+连线后点「生成代码」，会自动得到一份可编译的 DSL。下面的语法仍然值得了解，
+因为生成的代码就是这些内容。
+
 ## 2. 最小电路
 
 ```verilog
@@ -198,7 +202,41 @@ module toggle (
 
 Studio 的「诊断」标签会给出错误码和行号，点一下就能跳到出错位置。
 
-## 10. 从代码到红石
+## 10. 把电路拆成多个文件
+
+电路变大后，可以把模块拆到不同文件。子模块用 `cell` 调用：
+
+```verilog
+// half_adder.rf
+module half_adder(input a, input b, output sum, output carry) {
+  assign sum   = a ^ b;
+  assign carry = a & b;
+}
+```
+
+```verilog
+// top.rf
+module top(input a, input b, output sum, output carry) {
+  cell half_adder h(.a(a), .b(b), .sum(sum), .carry(carry));
+}
+```
+
+- `cell 模块名 实例名(.端口(信号), ...);`
+- 同一个模块可以实例化多次，实例名不能重复；
+- 子模块内部信号会自动加实例前缀，不会和父模块重名；
+- 模块不能循环调用自己，否则报 `E4101`。
+
+命令行传目录即可编译整个工程：
+
+```powershell
+redforge check  examples/multi --top ripple_add2
+redforge report examples/multi --top ripple_add2
+```
+
+Studio 左侧「工程文件」会列出所有 `.rf`，可以同时打开多个标签；诊断会标出
+`文件:行:列`，点击自动切换文件。完整例子见 `examples/multi/`。
+
+## 11. 从代码到红石
 
 1. 在 Studio 里编译，确认「诊断」为空；
 2. 点「I/O」，填输入、点“求值”，确认输出符合预期；
@@ -211,7 +249,7 @@ Studio 的「诊断」标签会给出错误码和行号，点一下就能跳到�
 redforge physical examples/xor1.rf -o xor1.schem
 ```
 
-## 11. 小练习
+## 12. 小练习
 
 1. 把第 2 节的 `and` 改成 `or`，观察输出变化。
 2. 用真值表生成器做一个“三输入多数表决”电路（三个里至少两个为 1 才输出 1）。
