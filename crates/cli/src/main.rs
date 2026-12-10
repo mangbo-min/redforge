@@ -8,9 +8,12 @@
 //!   redforge export <file.rf> [-o OUT]       导出 .litematic / .schem 结构文件
 //!   redforge physical <file.rf> [-o OUT]       导出真实红石 .schem
 //!   redforge gui      [--port N] [--no-open]   打开图形工作台（本地 Web 面板）
+//!   redforge mcp      [--dir DIR]              MCP Server（stdio）
+//!   redforge lsp      [--dir DIR]              LSP Server（stdio）
 //!   redforge ast    <file.rf>                打印 AST（调试）
 
 mod engine;
+mod lsp;
 mod mcp;
 mod studio;
 
@@ -49,6 +52,9 @@ fn main() -> ExitCode {
     }
     if args[0] == "mcp" {
         return mcp::run(&args[1..]);
+    }
+    if args[0] == "lsp" {
+        return lsp::run(&args[1..]);
     }
 
     let Cli {
@@ -690,6 +696,7 @@ fn usage() {
          \x20 redforge physical <file.rf... | dir> [--top NAME] [-o OUT.schem] [--layout auto|layered|linear]\n\
          \x20 redforge gui      [--port N] [--no-open] [--dir DIR]   图形工作台\n\
          \x20 redforge mcp      [--dir DIR]                         MCP Server（stdio）\n\
+         \x20 redforge lsp      [--dir DIR]                         LSP Server（stdio）\n\
          \x20 redforge ast    <file.rf... | dir>\n\
          \n\
          多文件: 传入多个文件或一个目录，模块会合并成一个工程；用 --top 选择顶层模块。\n\

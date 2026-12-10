@@ -48,6 +48,7 @@ redforge/
 │       ├── src/studio.rs  本地图形工作台 HTTP 服务
 │       ├── src/engine.rs  Studio 与 MCP 共用的分析引擎
 │       ├── src/mcp.rs     MCP Server（stdio JSON-RPC）
+│       ├── src/lsp.rs     LSP Server（stdio，实时诊断 + 补全）
 │       └── assets/        内嵌的编辑器页面（HTML/CSS/JS，无外部 CDN）
 ├── examples/           可运行的 DSL 示例
 │   ├── adder8.rf       8 位行波进位加法器（组合）
@@ -354,6 +355,22 @@ AI 的推荐流程是：读文档 → 写 `.rf` → `check` 读诊断修复 → 
 → `physical` 导出；构建失败时根据 `failure.net/from/to` 和 `attempts` 换布局重试。
 完整说明见 [MCP 使用指南](docs/mcp.md)。
 
+## 编辑器语言服务（M1-d）
+
+`redforge lsp` 通过 stdio 提供最小 LSP：
+
+- 打开、修改、保存 `.rf` 时重新编译，推送 `textDocument/publishDiagnostics`；
+- 诊断行列号从编译器的 1-based 转成 LSP 的 0-based；
+- `textDocument/completion` 提供关键字和当前文件里声明的信号名。
+
+```powershell
+redforge lsp --dir C:\path\to\project
+```
+
+在 VS Code 或其他支持 LSP 的编辑器里把 `redforge lsp --dir <工程>` 配成语言服务器
+即可看到实时错误下划线。定义跳转、跨文件索引尚未实现。细节见
+[LSP 说明](docs/lsp.md) 与 [ADR-0009](docs/adr/0009-lsp-server.md)。
+
 ## 结构可视化导出（M3-a，保留）
 
 `redforge export` 当前输出的是**结构可视化**文件，用来看布局、层数、密度和拓扑，
@@ -402,6 +419,7 @@ AI 的推荐流程是：读文档 → 写 `.rf` → `check` 读诊断修复 → 
 | 多文件工程与文件级诊断 | ✅（M5-b） |
 | Studio 工程树 / 积木编辑器 / 波形 / 构建失败定位 | ✅（M5-b） |
 | MCP Server（stdio）与 AI 工具集 | ✅（M6） |
+| LSP 实时诊断 + 补全 | ✅（M1-d，定义跳转待补） |
 | `cell` 标准单元实例化 | ⏳ 后续 |
 | `for` 循环 / 函数调用 | ⏳ 后续 |
 | 多模块层次化实例化 | ✅（M5-b） |
@@ -442,7 +460,7 @@ node vanilla\features.js
 - [x] M1-a 词法 / 语法 / AST
 - [x] M1-b 语义检查 / 位宽推断 / 常量折叠
 - [x] M1-c 网表 IR 与统计报告
-- [ ] M1-d LSP 语言服务（补全、跳转、实时诊断）
+- [x] M1-d LSP 语言服务（实时诊断 + 关键字/信号补全；定义跳转待补）
 - [x] M2-a 标准单元库（JSON + 内置 9 单元）
 - [x] M2-b 位级展开与技术映射
 - [x] M2-c 模板化布局与规则布线
@@ -478,10 +496,12 @@ node vanilla\features.js
 - [M5-b 多文件工程技术报告](docs/technical-report-m5b.md)
 - [M6 MCP Server 技术报告](docs/technical-report-m6.md)
 - [MCP 使用指南](docs/mcp.md)
+- [LSP 语言服务](docs/lsp.md)
 - [v0.2.0-m5a 发布说明](docs/announcement-v0.2.0-m5a.md)
 - [DSL 入门指南](docs/dsl-beginner-guide.md)
 - [ADR-0007 本地 Web 工作台](docs/adr/0007-local-web-studio.md)
 - [ADR-0008 MCP Server](docs/adr/0008-mcp-server.md)
+- [ADR-0009 LSP Server](docs/adr/0009-lsp-server.md)
 - [架构决策记录](docs/adr/)
 - 完整方案书见桌面 `红石专用代码编辑器开发方案书_v1.0.docx`
 
