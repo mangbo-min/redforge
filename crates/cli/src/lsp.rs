@@ -8,7 +8,7 @@
 //! 协议是 LSP 标准的 `Content-Length` 头 + JSON-RPC 2.0 正文。stdout 只写协议
 //! 消息，任何日志都写 stderr。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -188,46 +188,66 @@ impl Server {
             .iter()
             .map(|doc| ProjectFile::new(doc.name.clone(), doc.source.clone()))
             .collect();
-        let (_modules, _net, bag, map) = project::compile(&files, None);
+        // 默认只检查一个顶层模块；LSP 要让每个模块都收到自己的诊断，所以先拿到
+        // 模块表，再逐个把模块当顶层编译一遍，最后按位置去重合并。
+        let (modules, _net, default_bag, map) = project::compile(&files, None);
+        let mut bags = Vec::new();
+        let names: BTreeSet<String> = modules.iter().map(|module| module.name.clone()).collect();
+        if names.is_empty() {
+            bags.push(default_bag);
+        } else {
+            for name in names {
+                let (_modules, _net, bag, _map) = project::compile(&files, Some(&name));
+                bags.push(bag);
+            }
+        }
         let mut by_file: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         let mut global = Vec::new();
-        for diag in &bag.items {
-            let severity = match diag.level {
-                Level::Error => 1,
-                Level::Warning => 2,
-            };
-            let (file, line, col) = match diag.span {
-                Some(span) => match map.locate(span.line) {
-                    Some((name, local)) => (Some(name.to_string()), local, span.col),
-                    None => (None, span.line, span.col),
-                },
-                None => (None, 1, 1),
-            };
-            let item = json!({
-                "range": {
-                    "start": { "line": line.saturating_sub(1), "character": col.saturating_sub(1) },
-                    "end": { "line": line.saturating_sub(1), "character": col }
-                },
-                "severity": severity,
-                "code": diag.code,
-                "source": "redforge",
-                "message": diag.message,
-            });
-            match file {
-                Some(file) => by_file.entry(file).or_default().push(item),
-                None => global.push(item),
+        let mut seen = BTreeSet::new();
+        for bag in &bags {
+            for diag in &bag.items {
+                let severity = match diag.level {
+                    Level::Error => 1,
+                    Level::Warning => 2,
+                };
+                let (file, line, col) = match diag.span {
+                    Some(span) => match map.locate(span.line) {
+                        Some((name, local)) => (Some(name.to_string()), local, span.col),
+                        None => (None, span.line, span.col),
+                    },
+                    None => (None, 1, 1),
+                };
+                let key = (
+                    file.clone().unwrap_or_default(),
+                    line,
+                    col,
+                    diag.code.to_string(),
+                    diag.message.clone(),
+                );
+                if !seen.insert(key) {
+                    continue;
+                }
+                let item = json!({
+                    "range": {
+                        "start": { "line": line.saturating_sub(1), "character": col.saturating_sub(1) },
+                        "end": { "line": line.saturating_sub(1), "character": col }
+                    },
+                    "severity": severity,
+                    "code": diag.code,
+                    "source": "redforge",
+                    "message": diag.message,
+                });
+                match file {
+                    Some(file) => by_file.entry(file).or_default().push(item),
+                    None => global.push(item),
+                }
             }
         }
 
-        let active_name = self
-            .active
-            .as_deref()
-            .map(|uri| self.doc_name(uri))
-            .unwrap_or_default();
         let mut out = Vec::with_capacity(self.docs.len());
         for doc in &self.docs {
             let mut items = by_file.remove(&doc.name).unwrap_or_default();
-            if doc.name == active_name {
+            if self.active.as_deref() == Some(doc.uri.as_str()) {
                 // 没有跨行位置的全局诊断挂到当前编辑器，避免被静默丢弃。
                 items.extend(global.iter().cloned());
             }
@@ -436,6 +456,35 @@ mod tests {
         assert!(!diagnostics.is_empty());
         assert_eq!(diagnostics[0]["severity"], 1);
         assert_eq!(diagnostics[0]["range"]["start"]["line"], 0);
+    }
+
+    #[test]
+    fn multi_file_diagnostics_stay_in_their_file() {
+        let mut server = server();
+        server.upsert(
+            "file:///tmp/a.rf",
+            "module a(input x, output y) { assign y = x; }",
+        );
+        let reply = server.handle(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": "file:///tmp/b.rf",
+                    "text": "module b(input x, output y) { assign y = z; }"
+                }
+            }
+        }));
+        let a = reply
+            .iter()
+            .find(|msg| msg["params"]["uri"] == "file:///tmp/a.rf")
+            .unwrap();
+        let b = reply
+            .iter()
+            .find(|msg| msg["params"]["uri"] == "file:///tmp/b.rf")
+            .unwrap();
+        assert!(a["params"]["diagnostics"].as_array().unwrap().is_empty());
+        assert!(!b["params"]["diagnostics"].as_array().unwrap().is_empty());
     }
 
     #[test]
