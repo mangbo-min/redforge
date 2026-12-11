@@ -240,6 +240,7 @@ pub fn nand_demo() -> PhysicalGrid {
         owned: &owned,
         blocked: &blocked,
         row_penalty: &[],
+        jitter: 0,
     };
     let path = route_path_with(&grid, &opts, and.output, not.input("a"))
         .expect("NAND inter-cell route must succeed");

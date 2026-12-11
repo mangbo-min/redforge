@@ -1342,16 +1342,31 @@ fn build_with_config(
         );
     }
     let attempts = ROUTE_ATTEMPTS;
+    // 失败网络优先：某一轮被堵死的网络，下一轮先布它，避免随机洗牌
+    // 永远轮不到关键网络（大设计里这类“受害者”会一直变）。
+    let mut failed_nets: Vec<usize> = Vec::new();
 
     for attempt in 0..attempts {
         let mut trial = base.clone();
-        let order = route_order(
+        let mut order = route_order(
             routes.len(),
             if cfg.long_first { attempt + 1 } else { attempt },
             &spans,
             &source_x,
             &sink_count,
         );
+        if !failed_nets.is_empty() {
+            let front: Vec<usize> = failed_nets
+                .iter()
+                .rev()
+                .copied()
+                .filter(|ri| order.contains(ri))
+                .collect();
+            order.retain(|ri| !front.contains(ri));
+            let mut reordered = front;
+            reordered.extend(order);
+            order = reordered;
+        }
         let penalty = route_penalty(attempt, band_lo, band_hi, depth);
         let mut failure = None;
         let debug = std::env::var_os("RF_DUMP_ROUTES").is_some();
@@ -1369,6 +1384,9 @@ fn build_with_config(
                 owned: &owned,
                 blocked: &blocked,
                 row_penalty: &penalty,
+                // 第 0 轮不加扰动，保持小设计的既有结果；之后每轮换一种
+                // 等长路径偏好，给死锁留出回旋余地。
+                jitter: attempt as u32,
             };
             match route_tree_checked(&mut trial, &opts, route.source, &route.goals) {
                 Ok(paths) => {
@@ -1397,6 +1415,9 @@ fn build_with_config(
                         net: format!("{:?}", route.sig),
                     });
                     failure = last.clone();
+                    if !failed_nets.contains(&ri) {
+                        failed_nets.push(ri);
+                    }
                     if debug_build {
                         eprintln!(
                             "  attempt {attempt} failed at net {:?} src {:?} goals {:?} (goal {:?})",

@@ -68,16 +68,36 @@ pub struct RouteOptions<'a> {
     pub blocked: &'a HashSet<(u32, u32)>,
     /// 额外步进代价：`(z0, z1, cost)`，闭区间。用于把长线推离单元附近。
     pub row_penalty: &'a [(u32, u32, u32)],
+    /// 路径扰动种子。非零时给每个格子加一点确定性小代价，让同一条网络在
+    /// 不同尝试里选不同的等长路径，避免每次都被同一条“最贴边”的线堵死。
+    pub jitter: u32,
 }
 
 impl RouteOptions<'_> {
-    fn step_penalty(&self, z: u32) -> u32 {
-        self.row_penalty
+    fn step_penalty(&self, x: u32, z: u32) -> u32 {
+        let base: u32 = self
+            .row_penalty
             .iter()
             .filter(|(lo, hi, _)| (*lo..=*hi).contains(&z))
             .map(|(_, _, cost)| *cost)
-            .sum()
+            .sum();
+        if self.jitter == 0 {
+            return base;
+        }
+        base + path_jitter(x, z, self.jitter)
     }
+}
+
+/// 便宜的确定性扰动，只影响等长路径的选择。
+fn path_jitter(x: u32, z: u32, seed: u32) -> u32 {
+    let mut h = x
+        .wrapping_mul(0x9E37_79B1)
+        .wrapping_add(z.wrapping_mul(0x85EB_CA77))
+        .wrapping_add(seed.wrapping_mul(0xC2B2_AE3D));
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2545_F491);
+    h ^= h >> 13;
+    h & 3
 }
 
 /// 在空网格上从 `start` 搜到 `goal`，返回含两端点的路径。
@@ -100,6 +120,7 @@ pub fn route_path(
             owned: &owned,
             blocked: &blocked,
             row_penalty: &[],
+            jitter: 0,
         },
         start,
         goal,
@@ -172,7 +193,7 @@ pub fn route_path_with(
                     return;
                 }
                 let ni = index(nx, nz, next_level);
-                let ng = g + extra + opts.step_penalty(nz);
+                let ng = g + extra + opts.step_penalty(nx, nz);
                 if ng < dist[ni] {
                     dist[ni] = ng;
                     prev[ni] = cur;
@@ -256,6 +277,7 @@ pub fn route_tree_checked(
             owned: &owned,
             blocked: opts.blocked,
             row_penalty: opts.row_penalty,
+            jitter: opts.jitter,
         };
         let path = route_path_with(&working, &sub, start, goal).ok_or(goal)?;
         place_route(&mut working, &path);
@@ -492,6 +514,7 @@ pub fn fanout_demo() -> PhysicalGrid {
         owned: &owned,
         blocked: &blocked,
         row_penalty: &[],
+        jitter: 0,
     };
     let paths =
         route_tree(&mut grid, &opts, (2, 9), &[(10, 4), (10, 14)]).expect("fanout tree must route");
