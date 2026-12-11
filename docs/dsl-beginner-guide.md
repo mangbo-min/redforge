@@ -159,8 +159,9 @@ a–g 数码管。先用拉杆逐段点亮，确认灯位和接线，再接译�
 redforge physical examples/seven_seg_kit.rf -o seven_seg_kit.schem
 ```
 
-完整的 `seven_seg.rf` 译码器在 Studio 里可以直接预览数字；它的物理板子更大，
-当前仍按原来的灯列输出。
+完整的 `seven_seg.rf` 译码器在 Studio 里可以直接预览数字；但它的物理板子目前还
+构建不出来（155 个位级门会让现有路由器在端口附近失败），所以实体七段布局只对
+`seven_seg_kit.rf` 这类小设计自动启用。想动手玩实体灯，先用套件例子。
 
 ## 8. 时序：记住上一个状态
 

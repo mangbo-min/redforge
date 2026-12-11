@@ -850,6 +850,22 @@ fn configs_for(net: &NandNetlist, strategy: LayoutStrategy) -> Vec<BuildConfig> 
             linear: false,
             per_row: 0,
         },
+        // 大组合设计也需要“折起来的线性布局”：门按顺序折行，布线余量比按层
+        // 折叠更均匀，作为分层布局失败后的备选。
+        BuildConfig {
+            pitch_x: 16,
+            pitch_z: 11,
+            long_first: false,
+            linear: true,
+            per_row: 8,
+        },
+        BuildConfig {
+            pitch_x: 20,
+            pitch_z: 13,
+            long_first: false,
+            linear: true,
+            per_row: 12,
+        },
     ];
     // 时序网表没有拓扑层，只能线性排布；折叠成多行以缩短反馈线。
     let sequential = [
@@ -922,7 +938,7 @@ fn configs_for(net: &NandNetlist, strategy: LayoutStrategy) -> Vec<BuildConfig> 
     } else {
         &combinational
     };
-    let filtered: Vec<BuildConfig> = base
+    let mut filtered: Vec<BuildConfig> = base
         .iter()
         .copied()
         .filter(|cfg| match strategy {
@@ -931,12 +947,80 @@ fn configs_for(net: &NandNetlist, strategy: LayoutStrategy) -> Vec<BuildConfig> 
             LayoutStrategy::Linear => cfg.linear,
         })
         .collect();
+    // 大组合设计如果先试“单行线性”，板宽会到上千格，A* 在巨大空板上浪费几分钟。
+    // 门数超过阈值时先过滤掉过宽的配置，再让 auto 按估算板面从小到大排序；
+    // 显式指定 layered / linear 时保持策划者原顺序，只做过宽过滤。
+    if !net.sequential && net.gates.len() > LARGE_COMBINATIONAL_GATES {
+        filtered.retain(|cfg| estimated_width(net, cfg) <= MAX_AUTO_WIDTH);
+        if filtered.is_empty() {
+            let mut all = base.to_vec();
+            all.sort_by_key(|cfg| estimated_width(net, cfg));
+            filtered.push(all[0]);
+        }
+        if strategy == LayoutStrategy::Auto {
+            filtered.sort_by_key(|cfg| estimated_area(net, cfg));
+        }
+    }
     // 时序网表只有线性配置；显式要求分层时退回全部，避免空集合。
     if filtered.is_empty() {
         base.to_vec()
     } else {
         filtered
     }
+}
+
+/// 大组合设计的门槛：超过后 Auto 按估算板面排序，优先跑折叠布局。
+const LARGE_COMBINATIONAL_GATES: usize = 48;
+
+/// Auto 模式下超过这个估算宽度就不再尝试：A* 在几千格宽的空板上几乎不可能
+/// 在合理时间内布通，先失败比先跑十分钟更诚实。
+const MAX_AUTO_WIDTH: u64 = 512;
+
+/// 粗估某种布局的板面面积，只用于排序，不需要和真实尺寸完全一致。
+fn estimated_area(net: &NandNetlist, cfg: &BuildConfig) -> u64 {
+    let (max_col, max_rows) = estimated_bounds(net, cfg);
+    (max_col * u64::from(cfg.pitch_x) + 26) * (max_rows * u64::from(cfg.pitch_z) + 46)
+}
+
+fn estimated_width(net: &NandNetlist, cfg: &BuildConfig) -> u64 {
+    let (max_col, _) = estimated_bounds(net, cfg);
+    max_col * u64::from(cfg.pitch_x) + 26
+}
+
+fn estimated_bounds(net: &NandNetlist, cfg: &BuildConfig) -> (u64, u64) {
+    let gates = net.gates.len().max(1) as u64;
+    if cfg.linear {
+        let per_row = if cfg.per_row == 0 {
+            gates
+        } else {
+            u64::from(cfg.per_row.max(1))
+        };
+        let max_col = if gates >= per_row {
+            per_row - 1
+        } else {
+            gates - 1
+        };
+        return (max_col, (gates - 1) / per_row);
+    }
+    let max_cols = if cfg.per_row == 0 {
+        u32::MAX
+    } else {
+        cfg.per_row
+    };
+    let mut counts: HashMap<u32, u64> = HashMap::new();
+    for &layer in &layers_of(net) {
+        *counts
+            .entry(layer.saturating_sub(1) % max_cols)
+            .or_insert(0) += 1;
+    }
+    let max_col = counts.len().saturating_sub(1) as u64;
+    let max_rows = counts
+        .values()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(1);
+    (max_col, max_rows)
 }
 
 fn build_with_config(
@@ -1703,6 +1787,32 @@ mod tests {
         assert_eq!(LayoutStrategy::parse("LAYERED"), LayoutStrategy::Layered);
         assert_eq!(LayoutStrategy::parse("folded"), LayoutStrategy::Linear);
         assert_eq!(LayoutStrategy::parse("anything"), LayoutStrategy::Auto);
+    }
+
+    #[test]
+    fn large_combinational_design_starts_with_folded_layout() {
+        let design = design_of(
+            "module m(input [31:0] a, input [31:0] b, output [31:0] y) { assign y = a + b; }",
+        );
+        let net = lower_to_nand(&design).expect("lower");
+        assert!(net.gates.len() > LARGE_COMBINATIONAL_GATES);
+
+        let auto = configs_for(&net, LayoutStrategy::Auto);
+        assert!(auto[0].per_row != 0, "大组合设计的 auto 应先试折叠布局");
+        assert!(
+            auto.iter()
+                .all(|cfg| estimated_width(&net, cfg) <= MAX_AUTO_WIDTH),
+            "过宽的配置应该被过滤"
+        );
+        assert!(
+            auto.iter().all(|cfg| cfg.per_row != 0),
+            "单行布局应被宽度过滤掉"
+        );
+        assert!(
+            auto.windows(2)
+                .all(|pair| estimated_area(&net, &pair[0]) <= estimated_area(&net, &pair[1])),
+            "auto 应按估算板面从小到大尝试"
+        );
     }
 
     #[test]
