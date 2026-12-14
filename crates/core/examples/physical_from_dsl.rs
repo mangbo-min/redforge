@@ -107,10 +107,28 @@ fn main() {
     }
     let built = if tapped_outputs > 0 {
         redforge_core::physical::build::build_net(&nand)
+    } else if let Ok(layout) = env::var("RF_LAYOUT") {
+        // 诊断/复现用：强制一种布局策略（`auto` / `layered` / `linear`）。
+        redforge_core::physical::build::build_report_with_strategy(
+            &design,
+            redforge_core::physical::build::LayoutStrategy::parse(&layout),
+        )
+        .map_err(|failure| fail(format!("物理构建失败: {}", failure.error)))
     } else {
         build(&design)
     }
     .unwrap_or_else(|e| fail(format!("物理构建失败: {e}")));
+
+    // 结构自检：支撑、附着、红石线形状，以及「红石线紧贴强充能方块」这类
+    // 连通性审计看不到的隐性串扰（add4 的 y1 输出曾被它点亮）。
+    let physical_errors = built.grid.verify();
+    if !physical_errors.is_empty() {
+        fail(format!(
+            "物理自检失败（{} 项）: {:?}",
+            physical_errors.len(),
+            physical_errors
+        ));
+    }
 
     let size = built.grid.size();
     let blocks = built.grid.blocks().count();

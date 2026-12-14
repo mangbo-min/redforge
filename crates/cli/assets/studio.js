@@ -548,6 +548,8 @@ async function compile() {
 
 const FAILURE_LABELS = {
   route_failed: '布线失败',
+  net_not_connected: '连通性复核失败',
+  physical_verify_failed: '物理自检失败',
   sequential_unsupported: '时序不支持',
   bad_arity: '位级展开异常',
   display_needs_seven_outputs: '七段夹具不匹配',

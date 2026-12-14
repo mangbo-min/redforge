@@ -37,6 +37,14 @@ pub struct CellInstance {
     pub output: (u32, u32),
     /// 占位包围盒 `(x0, z0, x1, z1)`，右上开区间。
     pub bbox: (u32, u32, u32, u32),
+    /// 「敏感邻格」：紧挨着会被**强充能**的方块（中继器指向的石头、红石块、
+    /// 红石火把）的格子。
+    ///
+    /// 这些方块在某个输入组合下会把功率直接注入相邻红石线。原版里这是
+    /// 单格强充能，不是红石线之间的连通，所以路由器按「连通性」建模时看不到
+    /// 它。`add4` 的 `y1` 网络就是被别的单元反相石顺带点亮的：看上去布通、
+    /// 审计也全绿，但输出恒为 1。布线时必须把这些格子留空。
+    pub sensitive: Vec<(u32, u32)>,
 }
 
 impl CellInstance {
@@ -192,6 +200,15 @@ impl CellTemplate {
             .iter()
             .map(|(name, (x, z))| (*name, (origin.0 + x, origin.1 + z)))
             .collect();
+        let sensitive = self
+            .sensitive_cells()
+            .into_iter()
+            .filter_map(|(x, z)| {
+                let x = origin.0 as i64 + x as i64;
+                let z = origin.1 as i64 + z as i64;
+                (x >= 0 && z >= 0).then_some((x as u32, z as u32))
+            })
+            .collect();
         CellInstance {
             name: self.id,
             inputs,
@@ -202,7 +219,63 @@ impl CellTemplate {
                 origin.0 + self.width,
                 origin.1 + self.depth,
             ),
+            sensitive,
         }
+    }
+
+    /// 计算模板内「敏感邻格」的相对坐标。
+    ///
+    /// 判定规则：
+    /// * 中继器的**输出面**指向的石头会被强充能；
+    /// * 红石块本身就是强充能源；
+    /// * 红石火把会点亮相邻红石线（同层四邻与正上方）。
+    ///
+    /// 这些方块的四邻格（以及火把/石头上方格）如果在本模板里本来是空的，
+    /// 就不允许任何网络的红石线落进去。模板自己占用的格（例如火把东侧的输出
+    /// 红石线）不算敏感格，否则单元自己都接不上。
+    fn sensitive_cells(&self) -> Vec<(i32, i32)> {
+        use PhysicalBlock::*;
+        let occupied: HashSet<(u32, u32)> = self.blocks.iter().map(|(x, z, _)| (*x, *z)).collect();
+        let mut out = Vec::new();
+        for (x, z, block) in &self.blocks {
+            let source = match block {
+                // 中继器只强充能它输出面（`facing` 指向）的方块。
+                Stone => [Dir4::North, Dir4::South, Dir4::East, Dir4::West]
+                    .into_iter()
+                    .any(|dir| {
+                        let (dx, dz) = dir.delta();
+                        let rx = *x as i64 + dx as i64;
+                        let rz = *z as i64 + dz as i64;
+                        if rx < 0 || rz < 0 {
+                            return false;
+                        }
+                        let (rx, rz) = (rx as u32, rz as u32);
+                        self.blocks.iter().any(|(bx, bz, b)| {
+                            *bx == rx
+                                && *bz == rz
+                                && matches!(b, Repeater { facing, .. } if facing.delta() == (dx, dz))
+                        })
+                    }),
+                RedstoneTorch { .. } | RedstoneWallTorch { .. } | RedstoneBlock => true,
+                _ => false,
+            };
+            if !source {
+                continue;
+            }
+            for (dx, dz) in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)] {
+                let nx = *x as i64 + dx;
+                let nz = *z as i64 + dz;
+                // 相对坐标允许为负：单元顶边的火把/石头，其北邻格在包围盒外，
+                // 正好是布线最容易误踩的位置。
+                if nx >= 0 && nz >= 0 && occupied.contains(&(nx as u32, nz as u32)) {
+                    continue;
+                }
+                out.push((nx as i32, nz as i32));
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 }
 
@@ -230,7 +303,9 @@ pub fn nand_demo() -> PhysicalGrid {
     own.insert(not.input("a"));
     let mut blocked = HashSet::new();
     blocked.extend(and.blocked_cells());
+    blocked.extend(and.sensitive.iter().copied());
     blocked.extend(not.blocked_cells());
+    blocked.extend(not.sensitive.iter().copied());
 
     let owned: HashSet<(u32, u32, u8)> = own.iter().map(|&(x, z)| (x, z, 0)).collect();
     let opts = RouteOptions {
@@ -298,6 +373,25 @@ mod tests {
             .filter(|(_, b)| matches!(b, PhysicalBlock::RedstoneWallTorch { .. }))
             .count();
         assert_eq!(torches, 2);
+    }
+
+    #[test]
+    fn nand_sensitive_cells_cover_the_power_sources() {
+        let template = CellTemplate::nand();
+        let mut grid = PhysicalGrid::new();
+        grid.fill_floor(0, template.width + 2, template.depth + 2);
+        let cell = template.stamp(&mut grid, (10, 10));
+        // 石头 a 在 (12,10)，火把 a 在 (13,10)；石头 b 在 (12,14)，火把 b 在 (13,14)。
+        for expected in [(12, 9), (13, 9), (12, 15), (13, 15)] {
+            assert!(
+                cell.sensitive.contains(&expected),
+                "missing sensitive cell {expected:?}: {:?}",
+                cell.sensitive
+            );
+        }
+        // 模板自己占用的输出红石线不能被封死。
+        assert!(!cell.sensitive.contains(&(14, 10)));
+        assert!(!cell.sensitive.contains(&(15, 12)));
     }
 
     #[test]

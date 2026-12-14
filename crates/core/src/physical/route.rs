@@ -577,6 +577,30 @@ fn level_step_ok(grid: &PhysicalGrid, from: (u32, u32, u8), to: (u32, u32, u8)) 
     )
 }
 
+/// 在 `(x, z)` 放 `level` 层的支撑石，会不会把正下方红石线的斜向上台阶盖断。
+///
+/// 原版里下层红石线要斜向上连到高一层的线，要求下层线**头顶是空气**。高架线
+/// 的支撑石正好落在下层线头顶时，这条台阶就断了。长网络先布的一条支路可能
+/// 已经用台阶下到逻辑平面，随后同一网络的高架支路把支撑石压在上面，看上去
+/// 布通、实际丢信号（add3 的 `Gate(4)` 就是这样丢掉一个汇点）。
+fn support_severs_step(grid: &PhysicalGrid, x: u32, z: u32, level: u8) -> bool {
+    if level < 2 {
+        return false;
+    }
+    let support_y = level as u32;
+    let covered = BlockPos::new(x, support_y - 1, z);
+    if !matches!(grid.get(covered), Some(PhysicalBlock::Dust { .. })) {
+        return false;
+    }
+    let [width, _, depth] = grid.size();
+    neighbors(x, z, width, depth).into_iter().any(|(nx, nz)| {
+        matches!(
+            grid.get(BlockPos::new(nx, support_y, nz)),
+            Some(PhysicalBlock::Dust { .. })
+        )
+    })
+}
+
 /// 某层某格能否放红石线（含支撑与串扰检查）。
 fn is_free(grid: &PhysicalGrid, opts: &RouteOptions<'_>, x: u32, z: u32, level: u8) -> bool {
     if !is_cell_available(grid, opts, x, z, level) {
@@ -661,6 +685,10 @@ fn is_cell_available(
         }
         let support = BlockPos::new(x, support_y, z);
         if grid.get(support).is_some() {
+            return false;
+        }
+        // 支撑石不能盖住正下方红石线的斜向上台阶，否则会把这个台阶悄悄断开。
+        if support_severs_step(grid, x, z, level) {
             return false;
         }
         // 支撑石头不能与**其他网络**同层红石线相邻，否则会形成 `up` 连接。
@@ -818,6 +846,38 @@ mod tests {
         empty.fill_floor(0, 12, 12);
         assert!(level_step_ok(&empty, (5, 4, 0), (6, 4, 1)));
         assert!(level_step_ok(&empty, (6, 4, 1), (5, 4, 0)));
+    }
+
+    #[test]
+    fn opening_a_step_above_a_wire_is_rejected() {
+        let mut grid = PhysicalGrid::new();
+        grid.fill_floor(0, 12, 12);
+        // 低处线 (5,1,5) 已经用「支撑石 + 高一层线」连到 (6,2,5)。
+        grid.set(
+            BlockPos::new(5, 1, 5),
+            PhysicalBlock::Dust {
+                east: Shape::None,
+                north: Shape::None,
+                south: Shape::None,
+                west: Shape::None,
+            },
+        );
+        grid.set(BlockPos::new(6, 1, 5), PhysicalBlock::Stone);
+        grid.set(
+            BlockPos::new(6, 2, 5),
+            PhysicalBlock::Dust {
+                east: Shape::None,
+                north: Shape::None,
+                south: Shape::None,
+                west: Shape::None,
+            },
+        );
+        // 在低处线正上方放二层支撑石会盖住它，台阶立刻断开。
+        assert!(support_severs_step(&grid, 5, 5, 2));
+        // 邻列没有台阶，盖住水平线本身不影响连通。
+        assert!(!support_severs_step(&grid, 5, 6, 2));
+        // 一层支撑石不会盖住任何线（正下方是地面）。
+        assert!(!support_severs_step(&grid, 5, 5, 1));
     }
 
     #[test]

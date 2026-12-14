@@ -127,6 +127,7 @@ pub fn full_adder_demo() -> PhysicalGrid {
     let mut blocked = HashSet::new();
     for gate in gates {
         blocked.extend(gate.cell.blocked_cells());
+        blocked.extend(gate.cell.sensitive.iter().copied());
     }
     // 端口只允许从西侧接入：把端口南北两侧也设为不可走，避免路由把线贴到
     // 端口上，让端口有了南北方向的连接而无法把信号送进东侧的火把。

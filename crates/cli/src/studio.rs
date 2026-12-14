@@ -636,6 +636,19 @@ pub(crate) fn build_failure_json(failure: &BuildFailure) -> Value {
             map.insert("from".into(), json!([from.0, from.1]));
             map.insert("to".into(), json!([to.0, to.1]));
         }
+        BuildError::NetNotConnected {
+            net,
+            goal,
+            shorted_with,
+        } => {
+            map.insert("net".into(), json!(net));
+            map.insert("goal".into(), json!([goal.0, goal.1]));
+            map.insert("shortedWith".into(), json!(shorted_with));
+        }
+        BuildError::PhysicalVerifyFailed { first, count } => {
+            map.insert("firstError".into(), json!(first));
+            map.insert("errorCount".into(), json!(count));
+        }
         BuildError::SequentialUnsupported { gate } => {
             map.insert("gate".into(), json!(gate));
         }
@@ -675,6 +688,12 @@ fn build_failure_hint(error: &BuildError) -> &'static str {
         BuildError::BadArity { .. } => "这是位级展开的内部问题，请把设计附到 issue 里。",
         BuildError::RouteFailed { .. } => {
             "换一种布局策略重跑；仍失败时拆分模块，减少同时布线的网络数。"
+        }
+        BuildError::NetNotConnected { .. } => {
+            "真实红石复核发现了布线模型漏掉的断线/短接；换一种布局策略重跑，仍失败请附设计到 issue。"
+        }
+        BuildError::PhysicalVerifyFailed { .. } => {
+            "板子连通但结构自检失败（例如红石线贴住了会强充能的石头）；换一种布局策略重跑，仍失败请附设计到 issue。"
         }
         BuildError::DisplayNeedsSevenOutputs { .. } => {
             "七段夹具要求正好 7 位输出（seg[6:0]）；改用灯列或调整输出位宽。"

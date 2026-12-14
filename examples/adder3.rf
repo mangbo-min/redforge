@@ -1,0 +1,9 @@
+// 3 位行波进位加法器：26 个 NAND，用来验证中等规模组合电路的功能正确性。
+// `redforge physical examples/adder3.rf` 默认策略即可布通。
+module adder3 (
+  input  [2:0] a,
+  input  [2:0] b,
+  output [2:0] y
+) {
+  assign y = a + b;
+}

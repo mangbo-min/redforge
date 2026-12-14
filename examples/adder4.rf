@@ -1,0 +1,9 @@
+// 4 位行波进位加法器：中等规模组合电路，用于验证大设计布线。
+// `redforge physical examples/adder4.rf --layout layered` 可布通（约 90 秒）。
+module adder4 (
+  input  [3:0] a,
+  input  [3:0] b,
+  output [3:0] y
+) {
+  assign y = a + b;
+}

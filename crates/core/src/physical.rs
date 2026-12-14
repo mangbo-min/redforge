@@ -224,6 +224,12 @@ pub enum PhysicalError {
     Unsupported { pos: BlockPos, block: &'static str },
     /// 墙火把背后没有附着方块。
     DetachedWallTorch { pos: BlockPos, facing: Dir4 },
+    /// 红石线紧挨着会被强充能的方块。
+    ///
+    /// 中继器指向的石头、红石块会把功率直接注入相邻红石线；这不是红石线之间
+    /// 的连通，路由器按连通性建模时发现不了。`add4` 的 `y1` 网络曾被别的单元
+    /// 反相石点亮，导致输出恒 1。
+    CoupledDust { pos: BlockPos, source: BlockPos },
 }
 
 /// 稀疏方块表。构建期用 `BTreeMap`，导出时转成稠密体素网格。
@@ -305,6 +311,30 @@ impl PhysicalGrid {
 
     fn solid_at(&self, pos: BlockPos) -> bool {
         self.blocks.get(&pos).is_some_and(PhysicalBlock::is_solid)
+    }
+
+    /// 该方块是否会向相邻红石线**直接注入功率**。
+    ///
+    /// 红石块本身是强充能源；石头被中继器的输出面指向时会被强充能。红石火把
+    /// 也直接点亮相邻红石线，但它与单元自己的输出线本来就可能相邻，因此这里
+    /// 只检查石头与红石块，避免把模板的故意连接当成错误。
+    fn strong_power_source(&self, pos: BlockPos) -> bool {
+        match self.blocks.get(&pos) {
+            Some(PhysicalBlock::RedstoneBlock) => true,
+            Some(PhysicalBlock::Stone) => [Dir4::North, Dir4::South, Dir4::East, Dir4::West]
+                .into_iter()
+                .any(|dir| {
+                    let Some(repeater) = self.neighbor(pos, dir) else {
+                        return false;
+                    };
+                    matches!(
+                        self.blocks.get(&repeater),
+                        Some(PhysicalBlock::Repeater { facing, .. })
+                            if facing.delta() == dir.delta()
+                    )
+                }),
+            _ => false,
+        }
     }
 
     /// 红石线是否朝 `dir` 方向与相邻方块建立「侧面」连接。
@@ -401,6 +431,25 @@ impl PhysicalGrid {
                             expected,
                             actual,
                         });
+                    }
+                    for (dx, dy, dz) in [
+                        (1i64, 0i64, 0i64),
+                        (-1, 0, 0),
+                        (0, 1, 0),
+                        (0, -1, 0),
+                        (0, 0, 1),
+                        (0, 0, -1),
+                    ] {
+                        let nx = pos.x as i64 + dx;
+                        let ny = pos.y as i64 + dy;
+                        let nz = pos.z as i64 + dz;
+                        if nx < 0 || ny < 0 || nz < 0 {
+                            continue;
+                        }
+                        let source = BlockPos::new(nx as u32, ny as u32, nz as u32);
+                        if self.strong_power_source(source) {
+                            errors.push(PhysicalError::CoupledDust { pos: *pos, source });
+                        }
                     }
                 }
                 PhysicalBlock::Repeater { .. } => {
@@ -673,6 +722,38 @@ mod tests {
         assert!(grid.verify().iter().any(|e| matches!(
             e,
             PhysicalError::DetachedWallTorch { pos, .. } if *pos == BlockPos::new(2, 1, 1)
+        )));
+    }
+
+    #[test]
+    fn dust_next_to_a_strongly_powered_stone_is_rejected() {
+        let mut grid = PhysicalGrid::new();
+        grid.fill_floor(0, 8, 6);
+        // 中继器 facing=West：输入在西、输出在东，强充能东侧石头。
+        grid.set(
+            BlockPos::new(2, 1, 2),
+            PhysicalBlock::Repeater {
+                delay: 1,
+                facing: Dir4::West,
+                locked: false,
+                powered: false,
+            },
+        );
+        grid.set(BlockPos::new(3, 1, 2), PhysicalBlock::Stone);
+        grid.set(
+            BlockPos::new(3, 1, 3),
+            PhysicalBlock::Dust {
+                east: Shape::None,
+                north: Shape::None,
+                south: Shape::None,
+                west: Shape::None,
+            },
+        );
+        grid.refresh_dust_shapes();
+        assert!(grid.verify().iter().any(|e| matches!(
+            e,
+            PhysicalError::CoupledDust { pos, source }
+                if *pos == BlockPos::new(3, 1, 3) && *source == BlockPos::new(3, 1, 2)
         )));
     }
 
