@@ -406,9 +406,16 @@ cargo run -p redforge-cli -- check examples/multi --top ripple_add2
 点亮。于是输出夹具改成「灯前一台中继器、布线终点落在中继器西侧的红石线」，
 `build.rs` 的单元测试同步断言了这个几何。
 
+**板子是构建产物。** 改完夹具后只重建了译码器，harness 里的 `auto_add3.schem`
+还是旧构建（247 列）：它的 `y[2]` 被旧布线短接到 `!a[2]`，真机 64 例里只有
+`y[2]` 全反；`sim_strict.js` 逐例复现同一结果，确认不是验收端噪声。用当前代码
+重建（431 列）后离线 64/64、官方服 64/64；4 位加法器（791×4×46）同样重建后
+256/256。现在 `schems/` 只当构建产物对待，harness README 写清了全部重建命令。
+
 **结果。** 重建后的板子：`sim_strict.js` 16/16，官方 1.20.4
 （`--base 5000,80,3000`）16/16。同一处修复也复验了 46 NAND 的 `deco45`
-（751×4×29，12 445 方块）16/16。
+（751×4×29，12 445 方块）16/16，以及重建后的 3 位加法器 64/64（2 054 s）、
+4 位加法器 256/256（8 208 s）。
 
 复现：
 
@@ -421,6 +428,10 @@ cd ..\redstone-harness
 node vanilla\sim_strict.js specs\auto_seven_seg.json   # 离线物理级求值：16/16
 node vanilla\run_vanilla_spec.js specs\auto_seven_seg.json --base 5000,80,3000
 # [result] PASS 16/16
+node vanilla\run_vanilla_spec.js specs\auto_add3.json --base 3000,80,3000
+# [result] PASS 64/64
+node vanilla\run_vanilla_spec.js specs\auto_add4.json --base 4000,80,3000
+# [result] PASS 256/256
 ```
 
 这次失败也定下了后续规则：**只有连通性 + 电平常识是不够的**，凡是原版里「不成

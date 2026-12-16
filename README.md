@@ -220,8 +220,8 @@ redforge physical examples/seven_seg_kit.rf -o kit.schem --layout layered
 
 已知边界（详见技术报告 §7）：异步复位 + 自反馈的复位轨可能被贪心 A* 布出短路，
 因此计数器用同步复位验收；2 位计数器在现有线性布局下布不通。组合设计方面，
-拆线重布已让 4 位加法器和 155 门七段译码器布通；8 位加法器（91 NAND）仍受
-全局拥塞限制。最终裁决仍是官方 1.20.4 服务端。
+拆线重布已让 4 位加法器和 151 门七段译码器布通并通过真机验收；8 位加法器
+（91 NAND）仍受全局拥塞限制。最终裁决仍是官方 1.20.4 服务端。
 
 细节见 [M4 技术报告](docs/technical-report-m4.md) 与
 [ADR-0006](docs/adr/0006-sequential-and-simulation.md)。
@@ -291,19 +291,19 @@ cargo run -p redforge-core --example physical_from_dsl -- `
 可达，下一步应做协商式布线而不是继续加宽板面。大设计默认保留灯列，实体七段
 布局只对小设计自动启用。
 
-加法器的真实红石验收（MCHPRS，全新 plot）：
+加法器的真实红石验收（官方 1.20.4，RCON）：
 
 ```powershell
 cd ..\redstone-harness
-node run_spec.js specs/auto_add3.json   # 3 位：64/64（MCHPRS）
-node run_spec.js specs/auto_add4.json   # 4 位：256/256（MCHPRS）
+node vanilla\run_vanilla_spec.js specs\auto_add3.json --base 3000,80,3000  # 3 位：64/64
+node vanilla\run_vanilla_spec.js specs\auto_add4.json --base 4000,80,3000  # 4 位：256/256
 ```
 
-两版 schematic 都由 `physical_from_dsl` 直接生成；`auto_add4.schem` 用的是
-`--layout layered` 的 343×4×161 板（auto 默认会选 791×4×46 的折叠板，宽度超过
-MCHPRS 的 512 格 plot）。构建期现在会跑 `grid.verify()`：连通但结构非法（例如
-红石线贴住被强充能的石头、中继器互相锁定）的板子会直接判失败并换配置重布，
-不会导出。
+两版 schematic 都由 `physical_from_dsl` 用默认 `auto` 布局直接生成（3 位
+431×4×18、6 300 方块；4 位 791×4×46、15 961 方块）。两块板都宽于 MCHPRS 的
+512 格 plot，所以最终裁决在官方服完成；离线 `vanilla/sim_strict.js` 也给出
+64/64 与 256/256。构建期会跑 `grid.verify()`：连通但结构非法（例如红石线贴住
+被强充能的石头、中继器互相锁定）的板子会直接判失败并换配置重布，不会导出。
 
 译码器与七段译码器的真机验收（官方 1.20.4，RCON）：
 
@@ -521,15 +521,18 @@ node vanilla\features.js
       数码管预览、物理端口坐标
 - [x] M5-b（易学性）白话运算符 `and/or/xor/not`、Studio 学习面板与真值表生成器、
       零基础入门指南
-- [x] 实体七段套件：自定义 a–g 灯位、独立直通馈线与石隔离，MCHPRS harness
-      在 MCHPRS 与官方 1.20.4 上 18/18 通过（`examples/seven_seg_kit.rf`）
+- [x] 实体七段套件：自定义 a–g 灯位、独立直通馈线与石隔离，harness 在 MCHPRS 与
+      官方 1.20.4 上 18/18 通过（`examples/seven_seg_kit.rf`）
+- [x] 译码器真机验收：46 门 `deco45` 与 151 门 `seven_seg`（39 239 方块）在官方
+      1.20.4 上 16/16；定位并修掉中继器侧向锁定与「带换层的线点不亮灯」两处
+      原版语义坑，且都变成构建期硬约束（技术报告 §7.1）
 - [x] 多文件工程：目录/多文件编译、模块实例化与递归展开、文件级诊断映射、
       Studio 工程文件树与多标签编辑（`examples/multi/`）
 - [x] 可视化积木：输入/输出/AND/OR/XOR/NOT、拖拽与端口连线、一键生成 DSL
 - [x] 逐拍波形：每个输入的逐拍激励、自动时钟翻转、输入/输出波形画布
 - [x] M5-b 工作台增强：物理构建失败定位（网络/坐标/门）、布局策略切换与一键重跑
 - [x] 大设计布线（M5-b 收尾）：拆线重布（rip-up & reroute）+ 失败入口附近拆一条，
-      4 位加法器（约 90 s）与 155 门七段译码器（约 212 s）已布通；
+      4 位加法器（约 90 s）与 151 门七段译码器（约 212 s）已布通并通过真机验收；
       8 位加法器仍受全局拥塞限制，列为后续协商式布线工作
 - [x] M6 MCP Server + AI 集成：编译、映射、布局、验证、导出、harness 已暴露为
       MCP 工具，AI 可以写 DSL、读诊断、跑原版验收并自动修复
