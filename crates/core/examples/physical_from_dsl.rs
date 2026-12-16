@@ -258,6 +258,9 @@ fn build_spec(
         // `RF_SPEC_ORIGIN=x,y,z` 可覆盖；`RF_ORIGIN` 环境变量在运行时优先。
         "origin": spec_origin(),
         "resetEachCase": true,
+        // 组合板没有内部状态：放一次板子、后面只改拉杆即可，省掉上万次
+        // setblock。时序板必须逐用例重放，否则会带着上一拍的状态。
+        "reuseBoard": !nand.sequential,
         "settleTicks": 20,
         "advanceTicks": 600,
         "inputs": inputs,

@@ -384,6 +384,12 @@ fn can_insert_repeater(grid: &PhysicalGrid, path: &[RouteNode], i: usize) -> boo
     if !matches!(grid.get(dust), Some(PhysicalBlock::Dust { .. })) {
         return false;
     }
+    // 中继器不能被隔壁的中继器锁定：原版会冻结它的输出，整条网络就停在
+    // 上一拍的电平上。七段译码器板就是被这个坑到 10/16 的。
+    let facing = direction(-incoming.0 as i32, -incoming.1 as i32);
+    if grid.repeater_lock_conflict(dust, facing) {
+        return false;
+    }
     !side_branch(grid, node, incoming)
 }
 

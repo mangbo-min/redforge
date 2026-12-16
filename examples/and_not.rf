@@ -1,0 +1,8 @@
+// 最小复现：乘积项里带一个反相输入。
+module and_not (
+  input  a,
+  input  b,
+  output y
+) {
+  assign y = a & ~b;
+}

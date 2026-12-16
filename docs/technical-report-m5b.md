@@ -353,6 +353,77 @@ cargo run -p redforge-cli -- check examples/multi --top ripple_add2
 - 参数化模块、`generate`、`for` 循环尚未实现；
 - 失败定位覆盖物理构建阶段；MCHPRS / 原版 harness 的失败重跑仍由
   `redstone-harness` 的 Node 脚本负责，尚未接进 Studio；
-- 拆线重布已让 4 位加法器（39 NAND）和 155 门七段译码器布通；8 位加法器
+- 拆线重布已让 4 位加法器（39 NAND）和 151 门七段译码器布通，并且都在官方
+  1.20.4 上通过功能验收；8 位加法器
   （91 NAND）仍受全局拥塞限制，实测 24×15 / 32×20 均失败。失败网络单独在空
   底板上可达，下一步应做协商式布线（PathFinder 一类），而不是继续加宽板面。
+- MCHPRS 对这些大板的判定不再可复现：同一份 spec 连续两次得到 1/8 与 4/8。
+  `run_spec.js` 读的是 mineflayer 的客户端缓存，`/radvance` 突发推进后缓存会
+  滞后，读值可能早于模拟结果；官方服走 RCON `execute if block` + `/tick step`，
+  没有这个竞态。因此 M5-b 起「真机」只认官方服，MCHPRS 退回冒烟测试。
+
+### 7.1 七段译码器：从中继器锁定到真机通过
+
+**现象。** `seven_seg.rf`（151 NAND，687×4×146、约 3.9 万方块）第一次在官方
+1.20.4 上验收只拿到 **10/16**：
+
+| 输入 | 期望 | 实测 |
+| --- | --- | --- |
+| 0,1,4,5,8,9（`value[1] = 0`，输出非零） | 各自图案 | 七段全灭 |
+| 2,3,6,7（`value[1] = 1`） | 各自图案 | 正确 |
+| 10–15 | 全灭 | 正确 |
+
+排除掉的因素：网表正确（`nand_trace examples/seven_seg.rf 0000` 得到
+`seg = 0111111`）；等得够久（`value = 0` 连续 3100 tick 后仍是全灭）；输入确实
+接上了（`value[1]` 的拉杆—红石线功率 15→10 正常衰减）；不是振荡、不是灯缺方块
+更新。连通性审计、结构自检、以及只按电平求值的 `vanilla/sim_spec.js` 全都判它
+「没问题」——所以缺的不是布线，而是**原版红石语义**。
+
+**定位。** 为此写了 `vanilla/sim_strict.js`：在电平传播之上补两条原版语义。
+
+1. **中继器锁定**：一台中继器的输出面正对另一台的侧面时，后者输出被冻结；
+2. **强充能**：中继器指向的实体方块被强充能，四邻红石线直接满功率、四邻红石灯
+   点亮、附着其上的墙火把熄灭。
+
+用它重算旧板，结果与真机**逐例一致**（10/16，失败集合完全相同）；把锁定语义
+关掉（`SIM_LOCK=0`）同一块板立刻变成 16/16，把强充能关掉（`SIM_STRONG=0`）则
+退化成 1/16（火把永远不熄，整板常 1）。根因因此确定：板上有「中继器输出面正对
+另一台中继器侧面」的摆法，被锁的那台把电平冻在上一拍，于是 `!value[1]` 一路被
+拉成 0 —— 与前一段手工追线的推断吻合，只是落到了具体方块类型上。
+
+**修复。** 把这条原版语义变成构建期硬约束，而不是靠验收时发现：
+
+- `physical.rs`：新增 `PhysicalError::LockedRepeater`，`verify()` 逐台中继器
+  检查侧向锁定；`PhysicalGrid::repeater_lock_conflict()` 给布线器在落子前查询。
+- `route.rs`：`insert_repeaters` 回退寻找可插入点时，跳过会造成锁定冲突的格。
+- `build.rs`：结构自检（`support_floor` → `refresh_dust_shapes` → `verify()`）
+  把锁定与强耦合都当硬失败，非空就换配置重布，绝不导出。
+
+**同时修掉的第二个真机问题**是输出夹具。原设计用红石线直接贴在灯的西侧，而
+逐格探针（`vanilla/probe_vanilla.js`，用 `execute if block` 读真实方块状态）
+做的对照实验证明：只要该格红石线带 `north=up`（有下层来线），它的 `east` 形状
+就退化成 `none`，正东的灯点不亮；把同一格换成 `repeater[facing=west]` 则稳定
+点亮。于是输出夹具改成「灯前一台中继器、布线终点落在中继器西侧的红石线」，
+`build.rs` 的单元测试同步断言了这个几何。
+
+**结果。** 重建后的板子：`sim_strict.js` 16/16，官方 1.20.4
+（`--base 5000,80,3000`）16/16。同一处修复也复验了 46 NAND 的 `deco45`
+（751×4×29，12 445 方块）16/16。
+
+复现：
+
+```powershell
+cargo run -q --release -p redforge-core --example physical_from_dsl -- `
+  examples/seven_seg.rf ..\redstone-harness\schems\auto_seven_seg.schem `
+  ..\redstone-harness\specs\auto_seven_seg.json
+
+cd ..\redstone-harness
+node vanilla\sim_strict.js specs\auto_seven_seg.json   # 离线物理级求值：16/16
+node vanilla\run_vanilla_spec.js specs\auto_seven_seg.json --base 5000,80,3000
+# [result] PASS 16/16
+```
+
+这次失败也定下了后续规则：**只有连通性 + 电平常识是不够的**，凡是原版里「不成
+连线、却改变取值」的语义（锁定、强充能、换层形状退化、支撑石弱充能），都必须
+进 `verify()` 或布线约束，否则 MCHPRS 与离线模型会一起放过它。
+

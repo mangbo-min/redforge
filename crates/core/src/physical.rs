@@ -230,6 +230,12 @@ pub enum PhysicalError {
     /// 的连通，路由器按连通性建模时发现不了。`add4` 的 `y1` 网络曾被别的单元
     /// 反相石点亮，导致输出恒 1。
     CoupledDust { pos: BlockPos, source: BlockPos },
+    /// 两台中继器处在互相锁定的位置。
+    ///
+    /// 原版里侧向指过来的一台中继器会把另一台**锁住**：被锁的中继器输出冻结，
+    /// 不再跟随输入。这不是任何「连线错误」，只算电平的求值器也看不到，但七段
+    /// 译码器板就是这样整块算错的（16 个用例只过了 10 个）。
+    LockedRepeater { pos: BlockPos, other: BlockPos },
 }
 
 /// 稀疏方块表。构建期用 `BTreeMap`，导出时转成稠密体素网格。
@@ -452,13 +458,34 @@ impl PhysicalGrid {
                         }
                     }
                 }
-                PhysicalBlock::Repeater { .. } => {
+                PhysicalBlock::Repeater { facing, .. } => {
                     let below = BlockPos::new(pos.x, pos.y.saturating_sub(1), pos.z);
                     if pos.y == 0 || !self.solid_at(below) {
                         errors.push(PhysicalError::Unsupported {
                             pos: *pos,
                             block: "repeater",
                         });
+                    }
+                    for dir in [Dir4::North, Dir4::South, Dir4::East, Dir4::West] {
+                        let (dx, dz) = dir.delta();
+                        let nx = pos.x as i64 + dx as i64;
+                        let nz = pos.z as i64 + dz as i64;
+                        if nx < 0 || nz < 0 {
+                            continue;
+                        }
+                        let other_pos = BlockPos::new(nx as u32, pos.y, nz as u32);
+                        if let Some(PhysicalBlock::Repeater {
+                            facing: other_facing,
+                            ..
+                        }) = self.get(other_pos)
+                        {
+                            if repeaters_lock(*pos, *facing, other_pos, *other_facing) {
+                                errors.push(PhysicalError::LockedRepeater {
+                                    pos: *pos,
+                                    other: other_pos,
+                                });
+                            }
+                        }
                     }
                 }
                 PhysicalBlock::RedstoneLamp { .. } => {
@@ -502,6 +529,32 @@ impl PhysicalGrid {
         errors
     }
 
+    /// 在 `pos` 以 `facing`（输入侧）摆一台中继器，会不会和相邻中继器互相锁定。
+    ///
+    /// 布线器在落子前要问一次：原版里侧向指过来的中继器会冻结对方输出，纯连通
+    /// 性校验查不出来。这里把它变成硬约束。
+    pub fn repeater_lock_conflict(&self, pos: BlockPos, facing: Dir4) -> bool {
+        for dir in [Dir4::North, Dir4::South, Dir4::East, Dir4::West] {
+            let (dx, dz) = dir.delta();
+            let nx = pos.x as i64 + dx as i64;
+            let nz = pos.z as i64 + dz as i64;
+            if nx < 0 || nz < 0 {
+                continue;
+            }
+            let other = BlockPos::new(nx as u32, pos.y, nz as u32);
+            if let Some(PhysicalBlock::Repeater {
+                facing: other_facing,
+                ..
+            }) = self.get(other)
+            {
+                if repeaters_lock(pos, facing, other, *other_facing) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// 导出为 Sponge v3 `.schem` 字节流。
     pub fn to_sponge(&self, opts: &ExportOptions) -> Result<Vec<u8>, ExportError> {
         let mut voxel = VoxelGrid::new(
@@ -514,6 +567,27 @@ impl PhysicalGrid {
         }
         sponge_bytes(&voxel, opts)
     }
+}
+
+/// 中继器的输出格：`facing` 是输入侧，输出在反方向。
+fn repeater_output(pos: BlockPos, facing: Dir4) -> Option<BlockPos> {
+    let (dx, dz) = facing.delta();
+    let x = pos.x as i64 - dx as i64;
+    let z = pos.z as i64 - dz as i64;
+    (x >= 0 && z >= 0).then(|| BlockPos::new(x as u32, pos.y, z as u32))
+}
+
+/// 两台相邻中继器是否处在「互相锁定」的位置。
+///
+/// 原版规则：A 的输出正对 B 的侧面，且两者轴向垂直时，B 被 A 锁定。
+fn repeaters_lock(a: BlockPos, fa: Dir4, b: BlockPos, fb: Dir4) -> bool {
+    let (ax, az) = fa.delta();
+    let (bx, bz) = fb.delta();
+    if ax * bx + az * bz != 0 {
+        // 同轴的中继器首尾相接只是串联，不会锁定。
+        return false;
+    }
+    repeater_output(a, fa) == Some(b) || repeater_output(b, fb) == Some(a)
 }
 
 /// 用物理原语搭出 harness 里验证过的桥接电路。
@@ -755,6 +829,58 @@ mod tests {
             PhysicalError::CoupledDust { pos, source }
                 if *pos == BlockPos::new(3, 1, 3) && *source == BlockPos::new(3, 1, 2)
         )));
+    }
+
+    #[test]
+    fn a_repeater_pointing_into_another_ones_side_is_a_lock() {
+        let mut grid = PhysicalGrid::new();
+        grid.fill_floor(0, 6, 6);
+        // A 在 (2,1,2)，输入在西 → 输出朝东。
+        grid.set(
+            BlockPos::new(2, 1, 2),
+            PhysicalBlock::Repeater {
+                delay: 1,
+                facing: Dir4::West,
+                locked: false,
+                powered: false,
+            },
+        );
+        // B 在 (2,1,1)，输入在北 → 输出朝南，正对 A 的侧面。
+        grid.set(
+            BlockPos::new(2, 1, 1),
+            PhysicalBlock::Repeater {
+                delay: 1,
+                facing: Dir4::North,
+                locked: false,
+                powered: false,
+            },
+        );
+        assert!(grid.verify().iter().any(|e| matches!(
+            e,
+            PhysicalError::LockedRepeater { pos, other }
+                if *pos == BlockPos::new(2, 1, 2) && *other == BlockPos::new(2, 1, 1)
+        )));
+        // 布线器落子前必须能问出同样的答案。
+        assert!(grid.repeater_lock_conflict(BlockPos::new(2, 1, 1), Dir4::North));
+        assert!(!grid.repeater_lock_conflict(BlockPos::new(4, 1, 2), Dir4::West));
+    }
+
+    #[test]
+    fn repeaters_in_series_do_not_lock_each_other() {
+        let mut grid = PhysicalGrid::new();
+        grid.fill_floor(0, 8, 4);
+        for x in 2..=4 {
+            grid.set(
+                BlockPos::new(x, 1, 2),
+                PhysicalBlock::Repeater {
+                    delay: 1,
+                    facing: Dir4::West,
+                    locked: false,
+                    powered: false,
+                },
+            );
+        }
+        assert_eq!(grid.verify(), Vec::new());
     }
 
     #[test]

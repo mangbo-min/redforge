@@ -2,5 +2,6 @@
 **/*.rs.bk
 *.pdb
 /examples/out/
+/out/
 *.litematic
 *.schem

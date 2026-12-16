@@ -1227,9 +1227,9 @@ fn build_with_config(
     }
 
     // 输出夹具的几何：
-    // * `Columns`：右侧一列灯，灯西侧是馈线，再西侧是布线终点；
+    // * `Columns`：右侧一列灯，灯西侧是馈线（中继器），再西侧是布线终点；
     // * `SevenSegment`：7 盏灯按 a..g 摆成数码管，每盏灯的馈线都从西侧
-    //   接入，同样预留「馈线 + 终点」两格，保证灯前最后一段是直通线。
+    //   接入，同样预留「馈线 + 终点」两格。
     #[derive(Clone, Copy)]
     struct OutputFixture {
         lamp: (u32, u32),
@@ -1266,7 +1266,25 @@ fn build_with_config(
             BlockPos::new(lamp.0, 1, lamp.1),
             PhysicalBlock::RedstoneLamp { lit: false },
         );
-        grid.set(BlockPos::new(feed.0, 1, feed.1), dust());
+        // 灯前那一格必须是中继器，不能是红石线。
+        //
+        // 1.20.4 实测（干净区域、可复现）：红石线一旦带有 `up` 换层，它就不会
+        // 再点亮正东的红石灯——方块状态里 `east` 会退化成 `none`，即使显式
+        // `/setblock` 写 `east=side` 也会被立刻改回 `none`；而同样这根线驱动
+        // 中继器（`facing=west`）完全正常。deco45 的 y[1] 正是踩在这里
+        // （15/16），七段译码器的多盏灯也是同一原因。
+        //
+        // 中继器输入来自西侧的布线终点（`goal`），输出正东进灯；`facing`
+        // 取西表示输入侧在西。这样灯前最后一段不再依赖红石线形状。
+        grid.set(
+            BlockPos::new(feed.0, 1, feed.1),
+            PhysicalBlock::Repeater {
+                delay: 1,
+                facing: super::Dir4::West,
+                locked: false,
+                powered: false,
+            },
+        );
         // 灯会被四邻红石线点亮；除本输出网络的馈线格外，禁止别的网络靠近。
         block_around(&mut blocked, lamp.0, lamp.1, width, depth);
         if style == OutputStyle::SevenSegment {
@@ -1321,9 +1339,8 @@ fn build_with_config(
             continue;
         }
         let OutputFixture { feed, goal, .. } = fixtures[i];
-        // 灯前那一格必须是「直通」红石线。MCHPRS（以及部分版本的原版判定）
-        // 里，纯水平拐角（南北 + 东）不会点亮正东的红石灯，而直通或「上台阶 + 东」
-        // 会。因此把馈线前一格作为布线终点，并预置馈线，保证它是直的。
+        // 灯前那一格 `feed` 是中继器（见上），这里的布线终点是它西侧的
+        // `goal`。中继器只要求 `goal` 有信号，不再依赖红石线的形状。
         nets.entry(out.signal).or_default().push(Sink {
             goal,
             own: vec![feed, goal],
@@ -2159,7 +2176,7 @@ mod tests {
     }
 
     #[test]
-    fn output_feeds_enter_the_lamp_straight_from_the_west() {
+    fn output_feeds_enter_the_lamp_through_a_repeater() {
         // MCHPRS 不会用「南北 + 东」这种水平拐角的红石线点亮正东的灯，只有
         // 直通（或上台阶 + 东）才行。输出夹具必须保证灯前一格西侧有连线，
         // 否则真值表在灯这一步就会错。用全加器覆盖两个输出。
@@ -2184,16 +2201,20 @@ mod tests {
             );
             let feed = BlockPos::new(out.lamp.0 - 1, 1, out.lamp.1);
             match built.grid.get(feed) {
-                Some(PhysicalBlock::Dust { east, west, .. }) => {
-                    assert_eq!(*east, Shape::Side, "feed must point at the lamp: {out:?}");
-                    assert_ne!(
-                        *west,
-                        Shape::None,
-                        "feed must not be a bare corner: {out:?}"
-                    );
-                }
-                other => panic!("expected dust west of {out:?}, got {other:?}"),
+                // 灯前必须是中继器：带 `up` 换层的红石线不会点亮正东的灯
+                // （1.20.4 实测），中继器则稳定驱动灯。
+                Some(PhysicalBlock::Repeater { facing, .. }) => assert_eq!(
+                    *facing,
+                    crate::physical::Dir4::West,
+                    "feed repeater must take its input from the west: {out:?}"
+                ),
+                other => panic!("expected repeater west of {out:?}, got {other:?}"),
             }
+            let goal = BlockPos::new(out.lamp.0 - 2, 1, out.lamp.1);
+            assert!(
+                matches!(built.grid.get(goal), Some(PhysicalBlock::Dust { .. })),
+                "expected routing goal (dust) west of the feed repeater for {out:?}"
+            );
         }
     }
 
@@ -2233,12 +2254,18 @@ mod tests {
             );
             let feed = BlockPos::new(out.lamp.0 - 1, 1, out.lamp.1);
             match built.grid.get(feed) {
-                Some(PhysicalBlock::Dust { east, west, .. }) => {
-                    assert_eq!(*east, Shape::Side, "segment {i} feed must face east");
-                    assert_eq!(*west, Shape::Side, "segment {i} feed must be straight");
-                }
-                other => panic!("expected dust west of segment {i}, got {other:?}"),
+                Some(PhysicalBlock::Repeater { facing, .. }) => assert_eq!(
+                    *facing,
+                    crate::physical::Dir4::West,
+                    "segment {i} feed repeater must take input from the west"
+                ),
+                other => panic!("expected repeater west of segment {i}, got {other:?}"),
             }
+            let goal = BlockPos::new(out.lamp.0 - 2, 1, out.lamp.1);
+            assert!(
+                matches!(built.grid.get(goal), Some(PhysicalBlock::Dust { .. })),
+                "segment {i} needs a dust routing goal west of its feed repeater"
+            );
         }
     }
 

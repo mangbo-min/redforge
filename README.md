@@ -11,12 +11,13 @@
 >
 > 真实红石验收仍以官方 1.20.4 为准：`register1`（异步复位寄存器）**3/3**、
 > `counter1`（同步复位翻转计数器）**2/2**、`dff_simple`（无复位 DFF）**2/2**；
-> `reset_rails` 诊断板 MCHPRS 8/8；实体七段套件在 MCHPRS 与官方 1.20.4 上均
-> **18/18** 通过；3 位加法器 **64/64**、4 位加法器 **256/256**（MCHPRS，全新 plot）。
+> `reset_rails` 诊断板 MCHPRS 8/8；实体七段套件 **18/18**；46 门译码器
+> **16/16**；151 门七段译码器 **16/16**（687×4×146、3.9 万方块，见 §7.1）；
+> 3 位加法器 **64/64**、4 位加法器 **256/256**。
 >
 > 边界：异步复位 + 自反馈的复位轨在贪心 A* 下可能布出短路，2 位计数器在现有线性
-> 布局下布不通；8 位加法器（91 NAND）仍受全局拥塞限制。4 位加法器与 155 门七段
-> 译码器已在 `--layout layered` 下布通。这些是真实布线边界，已写入技术报告。
+> 布局下布不通；8 位加法器（91 NAND）仍受全局拥塞限制，实测 24×15 / 32×20 均失败。
+> 这些是真实布线边界，已写入技术报告。
 > MCP 只提供工具和结构化诊断，模型能力由客户端提供。
 
 ## 目录结构
@@ -279,8 +280,13 @@ cargo run -p redforge-core --example physical_from_dsl -- `
 - harness 的 18 个用例（全灭、全亮、单段、0–9 图案）在 MCHPRS 与官方 1.20.4 上
   全部通过。
 
-完整的 0–9 译码器 `seven_seg.rf` 已能物理构建：`--layout layered` 下 155 条网络
-在约 212 秒内全部布通（宽行距 24×15，拆线重布 3–4 次）。4 位加法器约 90 秒布通。
+完整的 0–9 译码器 `seven_seg.rf`（151 NAND）也能物理构建并**通过真机验收**：
+默认 `auto` 布局布出 687×4×146 的板子，`sim_strict.js` 与官方 1.20.4 都是
+**16/16**。这条路上修掉的两个原版语义坑（中继器侧向锁定、带换层的红石线点不亮
+正东的灯）现在都是构建期硬约束：`PhysicalGrid::verify()` 会报
+`LockedRepeater`，布线器不会把中继器放进互相锁定的位置，输出夹具统一改成
+「灯前一台中继器」。细节见 [M5-b 技术报告 §7.1](docs/technical-report-m5b.md)。
+
 8 位加法器仍受全局拥塞限制，实测 24×15 / 32×20 均失败；失败网络单独在空底板上
 可达，下一步应做协商式布线而不是继续加宽板面。大设计默认保留灯列，实体七段
 布局只对小设计自动启用。
@@ -289,14 +295,36 @@ cargo run -p redforge-core --example physical_from_dsl -- `
 
 ```powershell
 cd ..\redstone-harness
-node run_spec.js specs/auto_add3.json   # 3 位：64/64
-node run_spec.js specs/auto_add4.json   # 4 位：256/256
+node run_spec.js specs/auto_add3.json   # 3 位：64/64（MCHPRS）
+node run_spec.js specs/auto_add4.json   # 4 位：256/256（MCHPRS）
 ```
 
 两版 schematic 都由 `physical_from_dsl` 直接生成；`auto_add4.schem` 用的是
 `--layout layered` 的 343×4×161 板（auto 默认会选 791×4×46 的折叠板，宽度超过
 MCHPRS 的 512 格 plot）。构建期现在会跑 `grid.verify()`：连通但结构非法（例如
-红石线贴住被强充能的石头）的板子会直接判失败并换配置重布，不会导出。
+红石线贴住被强充能的石头、中继器互相锁定）的板子会直接判失败并换配置重布，
+不会导出。
+
+译码器与七段译码器的真机验收（官方 1.20.4，RCON）：
+
+```powershell
+cargo run -q --release -p redforge-core --example physical_from_dsl -- `
+  examples/deco45.rf ..\redstone-harness\schems\auto_deco45.schem `
+  ..\redstone-harness\specs\auto_deco45.json
+
+cargo run -q --release -p redforge-core --example physical_from_dsl -- `
+  examples/seven_seg.rf ..\redstone-harness\schems\auto_seven_seg.schem `
+  ..\redstone-harness\specs\auto_seven_seg.json
+
+cd ..\redstone-harness
+node vanilla\sim_strict.js specs/auto_seven_seg.json        # 离线物理级求值 16/16
+node vanilla\run_vanilla_spec.js specs/auto_deco45.json    --base 6000,80,3000
+node vanilla\run_vanilla_spec.js specs/auto_seven_seg.json --base 5000,80,3000
+```
+
+`sim_strict.js` 是这套流程的核心工具：它只读 `.schem`，逐格算红石线功率，并按
+原版语义处理中继器锁定与强充能，所以能在跑真机之前就复现「布通但值错」。
+`SIM_LOCK=0` / `SIM_STRONG=0` 可以关掉对应语义做对照。
 
 ## 多文件工程（M5-b）
 

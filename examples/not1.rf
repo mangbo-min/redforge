@@ -1,0 +1,7 @@
+// 最小复现：单输入反相。
+module not1 (
+  input  a,
+  output y
+) {
+  assign y = ~a;
+}

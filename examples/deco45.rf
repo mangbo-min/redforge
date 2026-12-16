@@ -1,0 +1,19 @@
+// 最小复现：从七段译码器裁下来的 case 分支，只保留 0/1/4/5 四个非零图案。
+module deco (
+  input  [3:0] value,
+  output [3:0] y
+) {
+  reg [3:0] out;
+
+  always @(*) {
+    case (value) {
+      4'd0: out = 4'b1000;
+      4'd1: out = 4'b0100;
+      4'd4: out = 4'b0010;
+      4'd5: out = 4'b0001;
+      default: out = 4'b0000;
+    }
+  }
+
+  assign y = out;
+}
