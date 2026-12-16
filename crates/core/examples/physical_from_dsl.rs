@@ -10,6 +10,10 @@
 //!
 //! 第三、四个参数可省略，默认写到当前目录。spec 里的拉杆/灯坐标全部来自
 //! [`Built`]，不是手写的；输入位数不超过 12 时会展开完整真值表。
+//!
+//! 诊断开关：`RF_DEBUG_BUILD=1` 打印每种布局、每轮尝试，以及失败汇点的四邻格
+//! （方块类型 / 所属网络 / 是否 `blocked`）；`RF_DUMP_ROUTES=1` 打印每条网络的
+//! 路径；`RF_LAYOUT=auto|layered|linear` 覆盖布局策略。
 
 use std::env;
 use std::fs;

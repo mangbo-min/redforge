@@ -1523,6 +1523,58 @@ fn build_with_config(
                             "  attempt {attempt} failed at net [{ri}] {:?} src {:?} goals {:?} (goal {:?})",
                             route.sig, route.source, route.goals, goal
                         );
+                        let mut around = Vec::new();
+                        for (dx, dz) in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)] {
+                            let nx = goal.0 as i64 + dx;
+                            let nz = goal.1 as i64 + dz;
+                            if nx < 0 || nz < 0 {
+                                around.push("edge".to_string());
+                                continue;
+                            }
+                            let (nx, nz) = (nx as u32, nz as u32);
+                            let owner = committed
+                                .iter()
+                                .position(|(_, paths)| {
+                                    paths.iter().flatten().any(|n| n.x == nx && n.z == nz)
+                                })
+                                .map(|idx| format!("#{idx}"))
+                                .unwrap_or_else(|| "-".to_string());
+                            let kind = match trial.get(BlockPos::new(nx, 1, nz)) {
+                                None => "air",
+                                Some(PhysicalBlock::Dust { .. }) if own.contains(&(nx, nz)) => {
+                                    "own-dust"
+                                }
+                                Some(PhysicalBlock::Dust { .. }) => "dust",
+                                Some(PhysicalBlock::Stone) => "stone",
+                                Some(PhysicalBlock::Repeater { .. }) => "repeater",
+                                Some(_) => "other",
+                            };
+                            around.push(format!(
+                                "({nx},{nz})={kind}/{owner}{}",
+                                if blocked.contains(&(nx, nz)) {
+                                    "/B"
+                                } else {
+                                    ""
+                                }
+                            ));
+                        }
+                        let over = committed
+                            .iter()
+                            .position(|(_, paths)| {
+                                paths
+                                    .iter()
+                                    .flatten()
+                                    .any(|n| n.x == goal.0 && n.z == goal.1 && n.level > 0)
+                            })
+                            .map(|idx| format!("#{idx}"))
+                            .unwrap_or_else(|| "-".to_string());
+                        eprintln!(
+                            "    goal {:?} own={} bridge-over={} around: {}",
+                            goal,
+                            own.contains(&goal),
+                            over,
+                            around.join(" ")
+                        );
                     }
                     // 找挡住失败入口的已布网络，拆掉它并把失败网络排回队首。
                     if reroutes < MAX_REROUTES && reroutes_used < reroute_budget {
