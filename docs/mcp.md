@@ -5,6 +5,10 @@
 让 AI 可以在同一套 DSL 和编译器上写代码、读诊断、验证并导出真实红石电路。
 
 服务只通过 **stdio** 通信，不监听网络端口；日志写 stderr，stdout 只写 JSON-RPC 消息。
+`shutdown` 请求回复后进程退出。
+
+当前版本：`v0.2.0-m6`。发布说明见
+[v0.2.0-m6](announcement-v0.2.0-m6.md)。
 
 ## 启动
 
@@ -46,7 +50,7 @@ redforge mcp --dir C:\path\to\your\project
 | `redforge_list_examples` | 列出工程 `examples/` 下的 `.rf` |
 | `redforge_read_file` | 读取工程内 `.rf` |
 | `redforge_write_file` | 写入工程内 `.rf`（自动建目录） |
-| `redforge_docs` | 读取内置文档：`beginner` / `readme` / `m5b` / `physical` |
+| `redforge_docs` | 读取内置文档：`beginner` / `readme` / `mcp` / `m5b` / `m6` / `physical` |
 | `redforge_harness` | 调用 `redstone-harness` 的 Node 验收脚本 |
 
 工程参数有两种写法，任选其一：
@@ -128,6 +132,7 @@ MCP 是行分隔的 JSON-RPC，可以直接用管道测试：
 - 文件读写限制在工程根目录内，只接受 `.rf`；`.schem` 只能写到工程内；
 - `redforge_harness` 只调用固定的 `node vanilla/run_vanilla_spec.js`，不执行任意命令；
 - harness 需要外部已启动的 MCHPRS / 官方 1.20.4 服务端，MCP 不负责启停游戏；
-- MCP 不包含大模型本身，AI 能力由客户端提供。
+- MCP 不包含大模型本身，AI 能力由客户端提供；
+- HTTP/SSE、远程鉴权和并发调度不在 M6 范围，如需要应另立 ADR。
 
 相关决策见 [ADR-0008](adr/0008-mcp-server.md)。

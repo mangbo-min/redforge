@@ -5,8 +5,8 @@
 
 红石专用 DSL 的一站式开发工具。目标是把逻辑代码直接编译为可在 Minecraft 中使用的红石电路结构。
 
-> 当前状态：**M6 MCP Server（可用，开发中）**。在 M5 工作台、多文件工程、
-> 可视化积木与逐拍波形的基础上，`redforge mcp` 现在把编译、求值、波形、物理构建、
+> 当前状态：**M1–M6 已完成（v0.2.0-m6）**。在 M5 工作台、多文件工程、
+> 可视化积木与逐拍波形的基础上，`redforge mcp` 把编译、求值、波形、物理构建、
 > 文件读写和 harness 暴露为 MCP 工具，AI 客户端可以直接写 DSL、读诊断、验证并导出。
 >
 > 真实红石验收仍以官方 1.20.4 为准：`register1`（异步复位寄存器）**3/3**、
@@ -76,7 +76,11 @@ redforge/
 │   ├── technical-report-m4.md     M4 技术报告
 │   ├── announcement-v0.2.0-m4.md  M4 发布说明
 │   ├── technical-report-m5a.md    M5-a 图形工作台技术报告
-│   └── announcement-v0.2.0-m5a.md M5-a 发布说明
+│   ├── technical-report-m5b.md    M5-b 多文件工程与物理布线技术报告
+│   ├── technical-report-m6.md     M6 MCP Server 技术报告
+│   ├── mcp.md                     MCP 使用指南
+│   ├── announcement-v0.2.0-m5a.md M5-a 发布说明
+│   └── announcement-v0.2.0-m6.md  M6 发布说明
 └── .github/workflows/  CI：fmt → clippy → test
 ```
 
@@ -553,7 +557,7 @@ node vanilla\features.js
 - [x] 大设计布线（M5-b 收尾）：拆线重布 + 协商式布线（PathFinder）兜底；3/4 位与
       8 位加法器、46/151 门译码器均已布通并通过官方 1.20.4 验收（技术报告 §7.1、§7.2）
 - [x] M6 MCP Server + AI 集成：编译、映射、布局、验证、导出、harness 已暴露为
-      MCP 工具，AI 可以写 DSL、读诊断、跑原版验收并自动修复
+      MCP 工具，AI 可以写 DSL、读诊断、跑原版验收并自动修复（v0.2.0-m6）
 
 ## 设计文档
 
@@ -566,6 +570,7 @@ node vanilla\features.js
 - [M5-a 图形工作台技术报告](docs/technical-report-m5a.md)
 - [M5-b 多文件工程技术报告](docs/technical-report-m5b.md)
 - [M6 MCP Server 技术报告](docs/technical-report-m6.md)
+- [v0.2.0-m6 发布说明](docs/announcement-v0.2.0-m6.md)
 - [MCP 使用指南](docs/mcp.md)
 - [LSP 语言服务](docs/lsp.md)
 - [v0.2.0-m5a 发布说明](docs/announcement-v0.2.0-m5a.md)

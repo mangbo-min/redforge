@@ -59,11 +59,15 @@ pub fn run(args: &[String]) -> ExitCode {
             // 通知（例如 notifications/initialized）不需要回复。
             continue;
         }
+        let shutdown = message.get("method").and_then(Value::as_str) == Some("shutdown");
         if let Some(response) = handle_message(&root, &message) {
             if writeln!(stdout, "{response}").is_err() {
                 break;
             }
             let _ = stdout.flush();
+        }
+        if shutdown {
+            break;
         }
     }
     ExitCode::SUCCESS
@@ -262,13 +266,13 @@ fn tool_defs() -> Value {
         },
         {
             "name": "redforge_docs",
-            "description": "读取内置文档：beginner（零基础 DSL 指南）、readme、m5b（技术报告）、physical（物理后端报告）。",
+            "description": "读取内置文档：beginner（零基础 DSL 指南）、readme、mcp（MCP 使用指南）、m5b（多文件工程与物理布线报告）、m6（MCP 技术报告）、physical（物理后端报告）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": {
                         "type": "string",
-                        "enum": ["beginner", "readme", "m5b", "physical"]
+                        "enum": ["beginner", "readme", "mcp", "m5b", "m6", "physical"]
                     }
                 },
                 "required": ["name"]
@@ -534,9 +538,14 @@ fn tool_docs(_root: &Path, args: &Value) -> Result<Value, String> {
             include_str!("../../../docs/dsl-beginner-guide.md"),
         ),
         "readme" => ("README.md", include_str!("../../../README.md")),
+        "mcp" => ("docs/mcp.md", include_str!("../../../docs/mcp.md")),
         "m5b" => (
             "docs/technical-report-m5b.md",
             include_str!("../../../docs/technical-report-m5b.md"),
+        ),
+        "m6" => (
+            "docs/technical-report-m6.md",
+            include_str!("../../../docs/technical-report-m6.md"),
         ),
         "physical" => (
             "docs/technical-report-m4.md",
@@ -807,7 +816,10 @@ mod tests {
             "redforge_eval",
             "redforge_wave",
             "redforge_physical",
+            "redforge_list_examples",
+            "redforge_read_file",
             "redforge_write_file",
+            "redforge_docs",
             "redforge_harness",
         ] {
             assert!(names.contains(&expected), "missing {expected}");
@@ -905,5 +917,61 @@ mod tests {
         assert!(safe_relative("C:/x.rf", "rf").is_err());
         assert!(safe_relative("examples/x.txt", "rf").is_err());
         assert!(safe_relative("examples/.hidden.rf", "rf").is_err());
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = env::temp_dir().join(format!("redforge-mcp-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("examples")).expect("create temp project");
+        root
+    }
+
+    #[test]
+    fn file_tools_stay_inside_the_project_root() {
+        let root = temp_root("files");
+        let source = "module m(input a, output y) { assign y = ~a; }";
+
+        let written = tool_write_file(
+            &root,
+            &json!({ "path": "examples/not1.rf", "source": source }),
+        )
+        .expect("write inside root");
+        assert_eq!(written["path"], "examples/not1.rf");
+        assert_eq!(written["bytes"].as_u64().unwrap() as usize, source.len());
+
+        let listed = tool_list_examples(&root).expect("list examples");
+        assert_eq!(listed["examples"][0]["path"], "examples/not1.rf");
+        assert_eq!(
+            listed["examples"][0]["bytes"].as_u64().unwrap() as usize,
+            source.len()
+        );
+
+        let read = tool_read_file(&root, &json!({ "path": "examples/not1.rf" }))
+            .expect("read inside root");
+        assert_eq!(read["source"], source);
+
+        assert!(tool_read_file(&root, &json!({ "path": "../outside.rf" })).is_err());
+        assert!(
+            tool_write_file(&root, &json!({ "path": "C:/outside.rf", "source": source })).is_err()
+        );
+        assert!(tool_read_file(&root, &json!({ "path": "examples/not1.txt" })).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn docs_tool_serves_the_mcp_guide_and_m6_report() {
+        let mcp = tool_docs(Path::new("."), &json!({ "name": "mcp" })).expect("mcp guide");
+        assert_eq!(mcp["path"], "docs/mcp.md");
+        assert!(mcp["content"]
+            .as_str()
+            .unwrap()
+            .contains("redforge_harness"));
+
+        let m6 = tool_docs(Path::new("."), &json!({ "name": "m6" })).expect("m6 report");
+        assert_eq!(m6["path"], "docs/technical-report-m6.md");
+        assert!(m6["content"].as_str().unwrap().contains("MCP Server"));
+
+        assert!(tool_docs(Path::new("."), &json!({ "name": "unknown" })).is_err());
     }
 }
