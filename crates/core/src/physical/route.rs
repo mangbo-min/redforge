@@ -18,6 +18,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
+use std::fmt;
 
 use super::{BlockPos, PhysicalBlock, PhysicalGrid, Shape};
 
@@ -50,6 +51,115 @@ impl RouteNode {
     }
 }
 
+/// 按 `(x, z, level)` 取路由状态下标（与 A* 内部状态编号一致）。
+pub fn route_state_index(width: u32, x: u32, z: u32, level: u8) -> usize {
+    ((z as usize * width as usize) + x as usize) * (MAX_LEVEL as usize + 1) + level as usize
+}
+
+/// 把路由状态下标还原成 `(x, z, level)`。
+pub fn route_state_decode(width: u32, state: usize) -> (u32, u32, u8) {
+    decode(state, width)
+}
+
+/// 协商式布线（PathFinder）的软冲突代价。
+///
+/// `usage` 是其他网络在每个 `(x, z, level)` 上的占用计数（含各网络终点），
+/// `history` 是全局历史拥塞代价。协商模式下别的网络的线不再是硬墙，而是按
+/// 冲突格数收费；多轮迭代提高 `present_weight` 并累积 `history`，直到冲突归零。
+pub struct SoftCosts<'a> {
+    pub width: u32,
+    pub depth: u32,
+    pub usage: &'a [u16],
+    pub history: &'a [u32],
+    pub present_weight: u32,
+}
+
+impl fmt::Debug for SoftCosts<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SoftCosts")
+            .field("width", &self.width)
+            .field("depth", &self.depth)
+            .field("present_weight", &self.present_weight)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SoftCosts<'_> {
+    fn usage(&self, x: u32, z: u32, level: u8) -> u32 {
+        self.usage[route_state_index(self.width, x, z, level)] as u32
+    }
+
+    fn history(&self, x: u32, z: u32, level: u8) -> u32 {
+        self.history[route_state_index(self.width, x, z, level)]
+    }
+
+    /// 其他网络是否占用了某个具体层格。
+    pub fn occupied(&self, x: u32, z: u32, level: u8) -> bool {
+        self.usage(x, z, level) > 0
+    }
+
+    /// 候选格 `(x, z, level)` 与“其他网络”冲突的即时/历史代价。
+    pub fn penalty(&self, x: u32, z: u32, level: u8) -> u32 {
+        let mut score = 0u32;
+        let mut other_hist = 0u32;
+        let mut add = |nx: u32, nz: u32, nl: u8, weight: u32| {
+            let u = self.usage(nx, nz, nl);
+            if u > 0 {
+                score += u * weight;
+                other_hist = other_hist.saturating_add(self.history(nx, nz, nl));
+            }
+        };
+        // 同格同层直接重叠；同格相邻层会撞支撑石/红石线。
+        add(x, z, level, 4);
+        if level > 0 {
+            add(x, z, level - 1, 4);
+        }
+        if level < MAX_LEVEL {
+            add(x, z, level + 1, 4);
+        }
+        for (dx, dz) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+            let nx = x as i64 + dx as i64;
+            let nz = z as i64 + dz as i64;
+            if nx < 0 || nz < 0 || nx >= self.width as i64 || nz >= self.depth as i64 {
+                continue;
+            }
+            let (nx, nz) = (nx as u32, nz as u32);
+            // 同层相邻短路；邻格高一层会通过支撑石向上串扰；本层支撑石
+            // 不能贴着邻格低一层的红石线。
+            add(nx, nz, level, 3);
+            if level < MAX_LEVEL {
+                add(nx, nz, level + 1, 3);
+            }
+            if level > 0 {
+                add(nx, nz, level - 1, 3);
+            }
+        }
+        // 二层桥的支撑石会盖断下方红石线的斜向上台阶：只有当下面那条线
+        // 真的在相邻格有换层（level 1）时才冲突。
+        if level == MAX_LEVEL && self.usage(x, z, 0) > 0 {
+            for (dx, dz) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x as i64 + dx as i64;
+                let nz = z as i64 + dz as i64;
+                if nx < 0 || nz < 0 || nx >= self.width as i64 || nz >= self.depth as i64 {
+                    continue;
+                }
+                let (nx, nz) = (nx as u32, nz as u32);
+                if self.usage(nx, nz, 1) > 0 {
+                    score += 4;
+                    other_hist = other_hist.saturating_add(self.history(x, z, 0));
+                    other_hist = other_hist.saturating_add(self.history(nx, nz, 1));
+                    break;
+                }
+            }
+        }
+        let own_hist = self.history(x, z, level);
+        self.present_weight
+            .saturating_mul(score)
+            .saturating_add(own_hist)
+            .saturating_add(other_hist)
+    }
+}
+
 /// 搜索边界，以及「属于本网络」和「整列不可走」的格。
 #[derive(Debug, Clone, Copy)]
 pub struct RouteOptions<'a> {
@@ -71,6 +181,8 @@ pub struct RouteOptions<'a> {
     /// 路径扰动种子。非零时给每个格子加一点确定性小代价，让同一条网络在
     /// 不同尝试里选不同的等长路径，避免每次都被同一条“最贴边”的线堵死。
     pub jitter: u32,
+    /// 协商式布线的软冲突代价；`None` 时保持原来的独占式硬约束行为。
+    pub soft: Option<&'a SoftCosts<'a>>,
 }
 
 impl RouteOptions<'_> {
@@ -121,6 +233,7 @@ pub fn route_path(
             blocked: &blocked,
             row_penalty: &[],
             jitter: 0,
+            soft: None,
         },
         start,
         goal,
@@ -140,9 +253,7 @@ pub fn route_path_with(
         return None;
     }
     let state_count = width as usize * depth as usize * (MAX_LEVEL as usize + 1);
-    let index = |x: u32, z: u32, level: u8| -> usize {
-        ((z as usize * width as usize) + x as usize) * (MAX_LEVEL as usize + 1) + level as usize
-    };
+    let index = |x: u32, z: u32, level: u8| -> usize { route_state_index(width, x, z, level) };
 
     let start_idx = index(start.0, start.1, 0);
     let goal_idx = index(goal.0, goal.1, 0);
@@ -193,7 +304,27 @@ pub fn route_path_with(
                     return;
                 }
                 let ni = index(nx, nz, next_level);
-                let ng = g + extra + opts.step_penalty(nx, nz);
+                let mut soft_cost = 0u32;
+                if let Some(soft) = opts.soft {
+                    soft_cost = soft.penalty(nx, nz, next_level);
+                    // 换层时低处线头顶（y=2）不能有别的网络的二层支撑石，
+                    // 否则真实的 `level_step_ok` 会判定台阶断开。
+                    let lower = match (level, next_level) {
+                        (0, 1) => Some((x, z)),
+                        (1, 0) => Some((nx, nz)),
+                        _ => None,
+                    };
+                    if let Some((lx, lz)) = lower {
+                        if soft.occupied(lx, lz, MAX_LEVEL) {
+                            soft_cost =
+                                soft_cost.saturating_add(soft.present_weight.saturating_mul(4));
+                        }
+                    }
+                }
+                let ng = g
+                    .saturating_add(extra)
+                    .saturating_add(opts.step_penalty(nx, nz))
+                    .saturating_add(soft_cost);
                 if ng < dist[ni] {
                     dist[ni] = ng;
                     prev[ni] = cur;
@@ -263,6 +394,13 @@ pub fn route_tree_checked(
     start: (u32, u32),
     goals: &[(u32, u32)],
 ) -> Result<Vec<Vec<RouteNode>>, (u32, u32)> {
+    // 协商布线必须保证每个网络的物理连接是一棵树：PathFinder 会把不同
+    // 网络的线挤得很近，旧的“从源点重新走 A*”允许新支路沿 own 树走一段、
+    // 离开后再接回来，形成带中继器的环。环在中继器延迟下会自锁成常亮，
+    // 让整块板的输出出错。协商模式下改用多源生长，每轮只在一处挂接。
+    if opts.soft.is_some() {
+        return route_tree_acyclic(grid, opts, start, goals);
+    }
     let mut working = grid.clone();
     let mut net: HashSet<(u32, u32)> = opts.own.clone();
     net.insert(start);
@@ -278,6 +416,7 @@ pub fn route_tree_checked(
             blocked: opts.blocked,
             row_penalty: opts.row_penalty,
             jitter: opts.jitter,
+            soft: opts.soft,
         };
         let path = route_path_with(&working, &sub, start, goal).ok_or(goal)?;
         place_route(&mut working, &path);
@@ -287,6 +426,355 @@ pub fn route_tree_checked(
         }
         paths.push(path);
     }
+    *grid = working;
+    Ok(paths)
+}
+
+/// 树中格 `(ax, az, al)` 在物理上是否会与候选格 `(x, z, level)` 直接相连。
+///
+/// 中继器只沿朝向轴连接，不认侧面；斜向换层只发生在两段红石线之间，
+/// 且上层必须有支撑石、下层头顶不能是实心方块（与 `audit_nets` 一致）。
+fn tree_connects(grid: &PhysicalGrid, ax: u32, az: u32, al: u8, x: u32, z: u32, level: u8) -> bool {
+    let Some(block) = grid.get(BlockPos::new(ax, al as u32 + 1, az)) else {
+        return false;
+    };
+    match block {
+        PhysicalBlock::Dust { .. } => {
+            if al == level {
+                return true;
+            }
+            if al == level + 1 {
+                // 树上是高一层红石线：其支撑石要在低层红石线的 y 上，
+                // 且低层候选格头顶不能是实心方块。
+                return matches!(
+                    grid.get(BlockPos::new(ax, level as u32 + 1, az)),
+                    Some(PhysicalBlock::Stone)
+                ) && !grid
+                    .get(BlockPos::new(x, level as u32 + 2, z))
+                    .is_some_and(PhysicalBlock::is_solid);
+            }
+            if al + 1 == level {
+                // 树下是低一层红石线：候选高层的支撑石会补上，低层头顶须是空气。
+                return !grid
+                    .get(BlockPos::new(ax, al as u32 + 2, az))
+                    .is_some_and(PhysicalBlock::is_solid);
+            }
+            false
+        }
+        PhysicalBlock::Repeater { facing, .. } => {
+            if al != level {
+                return false;
+            }
+            let (fx, fz) = facing.delta();
+            let dx = x as i64 - ax as i64;
+            let dz = z as i64 - az as i64;
+            (dx, dz) == (fx as i64, fz as i64) || (dx, dz) == (-(fx as i64), -(fz as i64))
+        }
+        _ => false,
+    }
+}
+
+/// 候选格 `(x, z, level)` 会物理连接到的树状态。
+fn adjacent_states(
+    grid: &PhysicalGrid,
+    set: &HashSet<(u32, u32, u8)>,
+    width: u32,
+    depth: u32,
+    x: u32,
+    z: u32,
+    level: u8,
+) -> Vec<(u32, u32, u8)> {
+    let mut hits = Vec::new();
+    for (nx, nz) in neighbors(x, z, width, depth) {
+        for nl in 0..=MAX_LEVEL {
+            if (nl as i32 - level as i32).abs() <= 1
+                && set.contains(&(nx, nz, nl))
+                && tree_connects(grid, nx, nz, nl, x, z, level)
+            {
+                hits.push((nx, nz, nl));
+            }
+        }
+    }
+    hits
+}
+
+/// 候选格会直接连到的预置 own 岛格（own 都在 level 0，只有候选在 0/1 层会相连）。
+fn adjacent_own0(
+    own0: &HashSet<(u32, u32)>,
+    width: u32,
+    depth: u32,
+    x: u32,
+    z: u32,
+    level: u8,
+) -> Vec<(u32, u32)> {
+    if level > 1 {
+        return Vec::new();
+    }
+    neighbors(x, z, width, depth)
+        .into_iter()
+        .filter(|cell| own0.contains(cell))
+        .collect()
+}
+
+/// 候选格是否与当前路径链上除 `cur` 之外的格重合或物理相邻。
+fn path_uses_or_touches(prev: &[usize], cur: usize, width: u32, x: u32, z: u32, level: u8) -> bool {
+    let mut p = cur;
+    while p != usize::MAX {
+        let (px, pz, pl) = decode(p, width);
+        if px == x && pz == z {
+            return true;
+        }
+        if p != cur
+            && (px as i64 - x as i64).abs() + (pz as i64 - z as i64).abs() == 1
+            && (pl as i32 - level as i32).abs() <= 1
+        {
+            return true;
+        }
+        p = prev[p];
+    }
+    false
+}
+
+/// 协商模式下的无环多源生长：每个汇点从已连通树最近处接一条新支路，
+/// 支路内部不得再碰树、预置 own 岛或自己，从而保证网络是一棵树。
+fn route_tree_acyclic(
+    grid: &mut PhysicalGrid,
+    opts: &RouteOptions<'_>,
+    start: (u32, u32),
+    goals: &[(u32, u32)],
+) -> Result<Vec<Vec<RouteNode>>, (u32, u32)> {
+    let (width, depth) = (opts.width, opts.depth);
+    let mut working = grid.clone();
+    let mut own0: HashSet<(u32, u32)> = opts.own.iter().copied().collect();
+    own0.insert(start);
+    let mut own_cells = own0.clone();
+    let mut owned: HashSet<(u32, u32, u8)> = opts.owned.clone();
+    owned.insert((start.0, start.1, 0));
+
+    // 初始连通树：own 中与源点 4 邻接的连通块（源引出线）。
+    let state_count = width as usize * depth as usize * (MAX_LEVEL as usize + 1);
+    let mut tree: HashSet<(u32, u32, u8)> = HashSet::new();
+    let mut tree_parent: Vec<usize> = vec![usize::MAX; state_count];
+    let mut stack = vec![start];
+    let mut seen = HashSet::new();
+    seen.insert(start);
+    tree.insert((start.0, start.1, 0));
+    while let Some((x, z)) = stack.pop() {
+        let from_state = route_state_index(width, x, z, 0);
+        for (nx, nz) in neighbors(x, z, width, depth) {
+            if own0.contains(&(nx, nz)) && seen.insert((nx, nz)) {
+                let ni = route_state_index(width, nx, nz, 0);
+                tree.insert((nx, nz, 0));
+                tree_parent[ni] = from_state;
+                stack.push((nx, nz));
+            }
+        }
+    }
+
+    let max_expansions = state_count.saturating_mul(4).max(200_000);
+    let mut paths = Vec::with_capacity(goals.len());
+
+    for &goal in goals {
+        if tree.contains(&(goal.0, goal.1, 0)) {
+            continue;
+        }
+        // 目标终点所在的 own 岛（终点与其所在单元的端口相邻）。
+        let mut goal_island: HashSet<(u32, u32)> = HashSet::new();
+        let mut stack = vec![goal];
+        goal_island.insert(goal);
+        while let Some((x, z)) = stack.pop() {
+            for (nx, nz) in neighbors(x, z, width, depth) {
+                if own0.contains(&(nx, nz)) && goal_island.insert((nx, nz)) {
+                    stack.push((nx, nz));
+                }
+            }
+        }
+
+        let mut dist = vec![u32::MAX; state_count];
+        let mut prev = vec![usize::MAX; state_count];
+        let mut heap = BinaryHeap::new();
+        let sub = RouteOptions {
+            width,
+            depth,
+            own: &own_cells,
+            owned: &owned,
+            blocked: opts.blocked,
+            row_penalty: opts.row_penalty,
+            jitter: opts.jitter,
+            soft: opts.soft,
+        };
+        for &(x, z, level) in &tree {
+            let idx = route_state_index(width, x, z, level);
+            dist[idx] = 0;
+            heap.push(Reverse((manhattan((x, z), goal), 0u32, idx)));
+        }
+        let goal_idx = route_state_index(width, goal.0, goal.1, 0);
+        let mut expansions = 0usize;
+        let mut found = false;
+
+        while let Some(Reverse((_f, g, cur))) = heap.pop() {
+            expansions += 1;
+            if expansions > max_expansions {
+                return Err(goal);
+            }
+            if g > dist[cur] {
+                continue;
+            }
+            if cur == goal_idx {
+                found = true;
+                break;
+            }
+            let (x, z, level) = decode(cur, width);
+            let from_tree = g == 0 && tree.contains(&(x, z, level));
+            for (nx, nz) in neighbors(x, z, width, depth) {
+                let mut relax = |next_level: u8, extra: u32| {
+                    if next_level > MAX_LEVEL {
+                        return;
+                    }
+                    if next_level != level
+                        && !level_step_ok(&working, (x, z, level), (nx, nz, next_level))
+                    {
+                        return;
+                    }
+                    if tree.contains(&(nx, nz, next_level)) {
+                        return;
+                    }
+                    let is_goal = next_level == 0 && (nx, nz) == goal;
+                    if own0.contains(&(nx, nz)) && !is_goal {
+                        return;
+                    }
+                    let tree_adj =
+                        adjacent_states(&working, &tree, width, depth, nx, nz, next_level);
+                    if from_tree {
+                        if tree_adj.len() != 1 || tree_adj[0] != (x, z, level) {
+                            return;
+                        }
+                    } else if !tree_adj.is_empty() {
+                        return;
+                    }
+                    for (ax, az) in adjacent_own0(&own0, width, depth, nx, nz, next_level) {
+                        if from_tree && (ax, az) == (x, z) {
+                            continue;
+                        }
+                        if is_goal && goal_island.contains(&(ax, az)) {
+                            continue;
+                        }
+                        // 进入终点前一格必然紧邻终点，允许从任意方向靠到终点。
+                        if (ax, az) == goal {
+                            continue;
+                        }
+                        return;
+                    }
+                    if path_uses_or_touches(&prev, cur, width, nx, nz, next_level) {
+                        return;
+                    }
+                    if !is_free(&working, &sub, nx, nz, next_level) {
+                        return;
+                    }
+                    let ni = route_state_index(width, nx, nz, next_level);
+                    let mut soft_cost = 0u32;
+                    if let Some(soft) = opts.soft {
+                        soft_cost = soft.penalty(nx, nz, next_level);
+                        let lower = match (level, next_level) {
+                            (0, 1) => Some((x, z)),
+                            (1, 0) => Some((nx, nz)),
+                            _ => None,
+                        };
+                        if let Some((lx, lz)) = lower {
+                            if soft.occupied(lx, lz, MAX_LEVEL) {
+                                soft_cost =
+                                    soft_cost.saturating_add(soft.present_weight.saturating_mul(4));
+                            }
+                        }
+                    }
+                    let ng = g
+                        .saturating_add(extra)
+                        .saturating_add(opts.step_penalty(nx, nz))
+                        .saturating_add(soft_cost);
+                    if ng < dist[ni] {
+                        dist[ni] = ng;
+                        prev[ni] = cur;
+                        let h = manhattan((nx, nz), goal);
+                        heap.push(Reverse((ng + h, ng, ni)));
+                    }
+                };
+                relax(level, 1);
+                if level < MAX_LEVEL {
+                    relax(level + 1, LEVEL_COST);
+                }
+                if level > 0 {
+                    relax(level - 1, LEVEL_COST);
+                }
+            }
+        }
+        if !found {
+            return Err(goal);
+        }
+
+        let mut path = Vec::new();
+        let mut cur = goal_idx;
+        loop {
+            let (x, z, level) = decode(cur, width);
+            path.push(RouteNode::new(x, z, level));
+            let p = prev[cur];
+            if p == usize::MAX {
+                break;
+            }
+            cur = p;
+        }
+        path.reverse();
+
+        place_route(&mut working, &path);
+        // 树是带根的有向树：记录每个新节点的父状态，再沿父链还原
+        // 源点到汇点的完整路径。中继器插入必须看到完整路径上的累计
+        // 距离；只按“挂接点到汇点”的支路长度会把上游衰减算漏。
+        let mut parent_state = route_state_index(width, path[0].x, path[0].z, path[0].level);
+        for node in &path[1..] {
+            let state = route_state_index(width, node.x, node.z, node.level);
+            tree.insert((node.x, node.z, node.level));
+            tree_parent[state] = parent_state;
+            parent_state = state;
+        }
+        for node in &path {
+            owned.insert((node.x, node.z, node.level));
+            own_cells.insert((node.x, node.z));
+        }
+        // 终点所在的 own 岛（门输入端口、输出灯前一级）同样挂到树上，
+        // 以便后续其他汇点可以在岛上继续分叉；同时给它们补上父状态。
+        let mut added_island: HashSet<(u32, u32)> = HashSet::new();
+        added_island.insert(goal);
+        let mut island_queue = vec![goal];
+        while let Some((x, z)) = island_queue.pop() {
+            let from_state = route_state_index(width, x, z, 0);
+            for (nx, nz) in neighbors(x, z, width, depth) {
+                if goal_island.contains(&(nx, nz)) && added_island.insert((nx, nz)) {
+                    let state = route_state_index(width, nx, nz, 0);
+                    if tree.insert((nx, nz, 0)) {
+                        tree_parent[state] = from_state;
+                    }
+                    island_queue.push((nx, nz));
+                }
+            }
+        }
+        for &(gx, gz) in &goal_island {
+            owned.insert((gx, gz, 0));
+        }
+
+        let mut full = Vec::new();
+        let mut cur = goal_idx;
+        loop {
+            let (x, z, level) = decode(cur, width);
+            full.push(RouteNode::new(x, z, level));
+            let p = tree_parent[cur];
+            if p == usize::MAX {
+                break;
+            }
+            cur = p;
+        }
+        full.reverse();
+        paths.push(full);
+    }
+
     *grid = working;
     Ok(paths)
 }
@@ -301,6 +789,12 @@ pub fn route_tree_checked(
 ///
 /// 返回新插入的中继器数量。
 pub fn insert_repeaters(grid: &mut PhysicalGrid, path: &[RouteNode]) -> usize {
+    insert_repeaters_impl(grid, path, false)
+}
+
+/// 协商树形布线专用的中继器插入：完整路径可能在主干上重叠，需要防止
+/// 两条支路先后在相邻格放中继器，或把分支点替换成中继器。
+fn insert_repeaters_impl(grid: &mut PhysicalGrid, path: &[RouteNode], acyclic: bool) -> usize {
     /// 从满功率格到下一个中继器/汇点的最远距离。15 点功率足够走 14 格，
     /// 但给拐角和汇点端口留出余量。
     const MAX_DUST_RUN: u32 = 10;
@@ -330,7 +824,7 @@ pub fn insert_repeaters(grid: &mut PhysicalGrid, path: &[RouteNode]) -> usize {
         let mut chosen = None;
         if hi > full {
             for j in (full + 1..=hi).rev() {
-                if can_insert_repeater(grid, path, j) {
+                if can_insert(grid, path, j, acyclic) {
                     chosen = Some(j);
                     break;
                 }
@@ -340,7 +834,7 @@ pub fn insert_repeaters(grid: &mut PhysicalGrid, path: &[RouteNode]) -> usize {
             // 这一段没有直线格（极端阶梯路线）。继续向前找第一个可用格，
             // 尽力保住信号；最终仍由 harness 裁决。
             let mut j = hi + 1;
-            while j < path.len() - 1 && !can_insert_repeater(grid, path, j) {
+            while j < path.len() - 1 && !can_insert(grid, path, j, acyclic) {
                 j += 1;
             }
             if j >= path.len() - 1 {
@@ -358,6 +852,16 @@ pub fn insert_repeaters(grid: &mut PhysicalGrid, path: &[RouteNode]) -> usize {
         // 回退插入后，`cursor` 处的功率由新中继器重新计算，下一轮再判断。
     }
     inserted
+}
+
+/// `path[i]` 是否适合放中继器：必须是直线、同一层、当前还是红石线，
+/// 且没有垂直方向的分支（否则中继器会切断侧向支路）。
+fn can_insert(grid: &PhysicalGrid, path: &[RouteNode], i: usize, acyclic: bool) -> bool {
+    if acyclic {
+        can_insert_repeater_acyclic(grid, path, i)
+    } else {
+        can_insert_repeater(grid, path, i)
+    }
 }
 
 /// `path[i]` 是否适合放中继器：必须是直线、同一层、当前还是红石线，
@@ -393,6 +897,25 @@ fn can_insert_repeater(grid: &PhysicalGrid, path: &[RouteNode], i: usize) -> boo
     !side_branch(grid, node, incoming)
 }
 
+/// 协商树形布线里的候选中继器格：在普通规则上，还要保证前后仍是
+/// 红石线（不能紧贴另一个中继器），并且没有换层分支或别的支路。
+fn can_insert_repeater_acyclic(grid: &PhysicalGrid, path: &[RouteNode], i: usize) -> bool {
+    if !can_insert_repeater(grid, path, i) {
+        return false;
+    }
+    let node = path[i];
+    let prev = path[i - 1];
+    let next = path[i + 1];
+    let prev_dust = BlockPos::new(prev.x, prev.dust_y(), prev.z);
+    let next_dust = BlockPos::new(next.x, next.dust_y(), next.z);
+    if !matches!(grid.get(prev_dust), Some(PhysicalBlock::Dust { .. }))
+        || !matches!(grid.get(next_dust), Some(PhysicalBlock::Dust { .. }))
+    {
+        return false;
+    }
+    !has_extra_wire_neighbor(grid, node, prev, next)
+}
+
 fn place_repeater(grid: &mut PhysicalGrid, path: &[RouteNode], i: usize) {
     let node = path[i];
     let prev = path[i - 1];
@@ -414,6 +937,14 @@ pub fn insert_tree_repeaters(grid: &mut PhysicalGrid, paths: &[Vec<RouteNode>]) 
     paths.iter().map(|path| insert_repeaters(grid, path)).sum()
 }
 
+/// 协商树形布线的完整路径去重版中继器插入。
+pub fn insert_tree_repeaters_acyclic(grid: &mut PhysicalGrid, paths: &[Vec<RouteNode>]) -> usize {
+    paths
+        .iter()
+        .map(|path| insert_repeaters_impl(grid, path, true))
+        .sum()
+}
+
 /// 路径在 `node` 处是否有垂直方向的红石线分支。
 fn side_branch(grid: &PhysicalGrid, node: RouteNode, incoming: (i64, i64)) -> bool {
     let perpendicular = (-incoming.1, incoming.0);
@@ -428,6 +959,41 @@ fn side_branch(grid: &PhysicalGrid, node: RouteNode, incoming: (i64, i64)) -> bo
             Some(PhysicalBlock::Dust { .. })
         ) {
             return true;
+        }
+    }
+    false
+}
+
+/// 路径节点 `node` 是否还物理连接着 `prev`/`next` 之外的线或中继器。
+///
+/// 树形网络在节点处可能有分叉；把节点换成中继器会切断其侧向/换层的
+/// 邻居。判断时用与审计相同的物理连接规则，而不只看同层正侧面的红石线。
+fn has_extra_wire_neighbor(
+    grid: &PhysicalGrid,
+    node: RouteNode,
+    prev: RouteNode,
+    next: RouteNode,
+) -> bool {
+    let [width, _, depth] = grid.size();
+    for (nx, nz) in neighbors(node.x, node.z, width, depth) {
+        for nl in 0..=MAX_LEVEL {
+            if (nl as i32 - node.level as i32).abs() > 1 {
+                continue;
+            }
+            let block = grid.get(BlockPos::new(nx, nl as u32 + 1, nz));
+            if !matches!(
+                block,
+                Some(PhysicalBlock::Dust { .. }) | Some(PhysicalBlock::Repeater { .. })
+            ) {
+                continue;
+            }
+            if !tree_connects(grid, nx, nz, nl, node.x, node.z, node.level) {
+                continue;
+            }
+            let expected = |p: RouteNode| (p.x, p.z, p.level);
+            if (nx, nz, nl) != expected(prev) && (nx, nz, nl) != expected(next) {
+                return true;
+            }
         }
     }
     false
@@ -521,6 +1087,7 @@ pub fn fanout_demo() -> PhysicalGrid {
         blocked: &blocked,
         row_penalty: &[],
         jitter: 0,
+        soft: None,
     };
     let paths =
         route_tree(&mut grid, &opts, (2, 9), &[(10, 4), (10, 14)]).expect("fanout tree must route");

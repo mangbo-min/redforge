@@ -101,6 +101,7 @@ fn route_net(
         blocked,
         row_penalty: &[],
         jitter: 0,
+        soft: None,
     };
     let paths = route_tree(grid, &opts, source, &goals)
         .unwrap_or_else(|| panic!("failed to route net from {source:?} to {sinks:?}"));

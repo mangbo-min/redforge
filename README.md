@@ -13,11 +13,11 @@
 > `counter1`（同步复位翻转计数器）**2/2**、`dff_simple`（无复位 DFF）**2/2**；
 > `reset_rails` 诊断板 MCHPRS 8/8；实体七段套件 **18/18**；46 门译码器
 > **16/16**；151 门七段译码器 **16/16**（687×4×146、3.9 万方块，见 §7.1）；
-> 3 位加法器 **64/64**、4 位加法器 **256/256**。
+> 3 位加法器 **64/64**、4 位加法器 **256/256**；8 位加法器 **64/64**
+> （177×4×211、35 983 方块，默认 `auto` 的协商式布线兜底，见 §7.2）。
 >
 > 边界：异步复位 + 自反馈的复位轨在贪心 A* 下可能布出短路，2 位计数器在现有线性
-> 布局下布不通；8 位加法器（91 NAND）仍受全局拥塞限制，实测 24×15 / 32×20 均失败。
-> 这些是真实布线边界，已写入技术报告。
+> 布局下布不通。这些是真实布线边界，已写入技术报告。
 > MCP 只提供工具和结构化诊断，模型能力由客户端提供。
 
 ## 目录结构
@@ -221,7 +221,9 @@ redforge physical examples/seven_seg_kit.rf -o kit.schem --layout layered
 已知边界（详见技术报告 §7）：异步复位 + 自反馈的复位轨可能被贪心 A* 布出短路，
 因此计数器用同步复位验收；2 位计数器在现有线性布局下布不通。组合设计方面，
 拆线重布已让 4 位加法器和 151 门七段译码器布通并通过真机验收；8 位加法器
-（91 NAND）仍受全局拥塞限制。最终裁决仍是官方 1.20.4 服务端。
+（140 NAND）在正常布局与拆线重布全部失败后由协商式布线（PathFinder）兜底布通，
+并通过官方 1.20.4 验收。协商兜底只在正常布局失败后触发，不改变已验收板子的几何。
+最终裁决仍是官方 1.20.4 服务端。
 
 细节见 [M4 技术报告](docs/technical-report-m4.md) 与
 [ADR-0006](docs/adr/0006-sequential-and-simulation.md)。
@@ -287,11 +289,25 @@ cargo run -p redforge-core --example physical_from_dsl -- `
 `LockedRepeater`，布线器不会把中继器放进互相锁定的位置，输出夹具统一改成
 「灯前一台中继器」。细节见 [M5-b 技术报告 §7.1](docs/technical-report-m5b.md)。
 
-8 位加法器仍布不通：6 种布局、每种 8 轮网络顺序都在同一类终点死锁上放弃。
-诊断（`RF_DEBUG_BUILD=1`）显示根因是贪心 A* 没有前瞻——终点会被别人的竖线或
-高架桥夹住，或者源点走廊被切断；下一步是协商式布线（PathFinder），细节与
-复现见 [M5-b 技术报告 §7.2](docs/technical-report-m5b.md)。大设计默认保留灯列，
-实体七段布局只对小设计自动启用。
+8 位加法器（140 NAND）现在也能布通并通过真机验收：默认 `auto` 在正常布局与拆线重布
+全部失败后，对门数 > 48 的折叠线性配置启用协商式布线（PathFinder）兜底，布出
+177×4×211、35 983 方块的板子；离线 `sim_strict.js` 1024/1024 通过，官方 1.20.4
+抽取 64 个代表性用例 64/64 通过（`--base 7000,80,3000`）。旧版贪心 A* 卡在终点死锁；
+协商布线的树形生长保证每个网络的物理连接无环，中继器按源点到汇点的完整路径累计
+距离插入，避免共享主干被切断或信号衰减到 0。实现与复现见
+[M5-b 技术报告 §7.2](docs/technical-report-m5b.md)。协商兜底只在正常布局全部失败后
+才触发；重建验证过 3/4 位加法器、七段译码器与 `deco45` 的几何不变。大设计默认保留
+灯列，实体七段布局只对小设计自动启用。
+
+重建 8 位加法器板并填入 64 个验收用例（在 `redforge` 目录执行）：
+
+```powershell
+cargo run -q --release -p redforge-core --example physical_from_dsl -- `
+  ..\redforge\examples\adder8.rf ..\redstone-harness\schems\auto_add8.schem `
+  ..\redstone-harness\specs\auto_add8.json
+cd ..\redstone-harness
+node vanilla\gen_add8_cases.js specs\auto_add8.json
+```
 
 加法器的真实红石验收（官方 1.20.4，RCON）：
 
@@ -299,6 +315,7 @@ cargo run -p redforge-core --example physical_from_dsl -- `
 cd ..\redstone-harness
 node vanilla\run_vanilla_spec.js specs\auto_add3.json --base 3000,80,3000  # 3 位：64/64
 node vanilla\run_vanilla_spec.js specs\auto_add4.json --base 4000,80,3000  # 4 位：256/256
+node vanilla\run_vanilla_spec.js specs\auto_add8.json --base 7000,80,3000  # 8 位：64/64
 ```
 
 两版 schematic 都由 `physical_from_dsl` 用默认 `auto` 布局直接生成（3 位
@@ -533,9 +550,8 @@ node vanilla\features.js
 - [x] 可视化积木：输入/输出/AND/OR/XOR/NOT、拖拽与端口连线、一键生成 DSL
 - [x] 逐拍波形：每个输入的逐拍激励、自动时钟翻转、输入/输出波形画布
 - [x] M5-b 工作台增强：物理构建失败定位（网络/坐标/门）、布局策略切换与一键重跑
-- [x] 大设计布线（M5-b 收尾）：拆线重布（rip-up & reroute）+ 失败入口附近拆一条，
-      4 位加法器与 151 门七段译码器已布通并通过真机验收；8 位加法器仍卡在
-      终点死锁，诊断见技术报告 §7.2，下一步是协商式布线（PathFinder）
+- [x] 大设计布线（M5-b 收尾）：拆线重布 + 协商式布线（PathFinder）兜底；3/4 位与
+      8 位加法器、46/151 门译码器均已布通并通过官方 1.20.4 验收（技术报告 §7.1、§7.2）
 - [x] M6 MCP Server + AI 集成：编译、映射、布局、验证、导出、harness 已暴露为
       MCP 工具，AI 可以写 DSL、读诊断、跑原版验收并自动修复
 

@@ -226,7 +226,7 @@ release 实测（2026-12，`--layout layered`，宽行距 24×15）：
 | --- | --- | --- |
 | `examples/adder4.rf` | 39 NAND | 89.1 s 布通 |
 | `examples/seven_seg.rf` | 151 NAND | 211.8 s 布通（155 条网络）|
-| `examples/adder8.rf` | 91 NAND | 仍失败，见 §5.7 的剩余边界 |
+| `examples/adder8.rf` | 140 NAND | 当时仍失败；现由 §7.2 的协商式布线兜底 |
 
 七段译码器的失败点集中在端口附近（例如 `Gate(83)` 从 `(37,112)` 到 `(49,101)`
 无路可走）：每个门输入的西侧只有一格预置接入红石线，北/南两格被 `blocked`
@@ -262,10 +262,11 @@ release 实测（2026-12，`--layout layered`，宽行距 24×15）：
 | A* 等长路径扰动（jitter） | 单独不够；现在与拆线一起使用 |
 | 失败网络下一轮优先（fail-first） | 单独不够；现在与拆线一起使用 |
 
-8 位加法器（91 NAND）在 24×15 和 32×20 下仍会失败：失败点从输入通道转移到
+8 位加法器（140 NAND）在 24×15 和 32×20 下仍会失败：失败点从输入通道转移到
 列间网络（例如 `Gate(74)` 从 `(785,8)` 到 `(809,30)`），该网络单独在空底板上
 可达，说明剩余瓶颈是全局拥塞。继续加宽板面只会放大 A* 的搜索空间（32×20 实测
-1167 s 仍失败），下一步应做协商式布线（PathFinder 一类），而不是盲目加宽。
+1167 s 仍失败）。以上是引入协商式布线前的记录；该设计现已由 §7.2 的协商式布线
+兜底布通并通过真机验收。
 
 ### 5.8 强充能方块的隐性耦合
 
@@ -354,9 +355,8 @@ cargo run -p redforge-cli -- check examples/multi --top ripple_add2
 - 失败定位覆盖物理构建阶段；MCHPRS / 原版 harness 的失败重跑仍由
   `redstone-harness` 的 Node 脚本负责，尚未接进 Studio；
 - 拆线重布已让 4 位加法器（39 NAND）和 151 门七段译码器布通，并且都在官方
-  1.20.4 上通过功能验收；8 位加法器
-  （91 NAND）仍受全局拥塞限制，实测 24×15 / 32×20 均失败。失败网络单独在空
-  底板上可达，下一步应做协商式布线（PathFinder 一类），而不是继续加宽板面。
+  1.20.4 上通过功能验收；8 位加法器（140 NAND）在正常布局与拆线重布全部失败后
+  由协商式布线（PathFinder）兜底，同样通过了官方 1.20.4 验收（§7.2）。
 - MCHPRS 对这些大板的判定不再可复现：同一份 spec 连续两次得到 1/8 与 4/8。
   `run_spec.js` 读的是 mineflayer 的客户端缓存，`/radvance` 突发推进后缓存会
   滞后，读值可能早于模拟结果；官方服走 RCON `execute if block` + `/tick step`，
@@ -438,9 +438,9 @@ node vanilla\run_vanilla_spec.js specs\auto_add4.json --base 4000,80,3000
 连线、却改变取值」的语义（锁定、强充能、换层形状退化、支撑石弱充能），都必须
 进 `verify()` 或布线约束，否则 MCHPRS 与离线模型会一起放过它。
 
-### 7.2 8 位加法器：还差协商式布线
+### 7.2 8 位加法器：协商式布线兜底与真机验收
 
-`adder8.rf`（91 NAND）是目前唯一还布不通的组合设计。2026-12 用当前代码复跑：
+`adder8.rf`（140 NAND）曾是唯一还布不通的组合设计。2026-12 旧版代码复跑时：
 `auto` 会试 6 种布局（242×359、206×467、882×411 等），`--layout layered` 试 4 种，
 每种都跑 8 轮网络顺序、每轮最多 64 次拆线重布，最后以
 `8 rounds without an eviction` 放弃，总耗时约 32 分钟。
@@ -459,7 +459,7 @@ node vanilla\run_vanilla_spec.js specs\auto_add4.json --base 4000,80,3000
 本身可入，A* 仍然报告不可达——说明源点一侧的走廊在某处被切断，而失败点只会
 报“目标不可达”，不会指出切口在哪。这类问题无法靠“拆掉挡在入口的那条线”修。
 
-作为对照实验，临时把灯前两列锁成「只许在灯所在行横向接近」后，第 1 类死锁
+作为对照实验，曾临时把灯前两列锁成「只许在灯所在行横向接近」后，第 1 类死锁
 确实消失（第一个失败点从输出终点移到门输入终点），但第 3 类立刻接手，说明
 单点补丁不够，实验没有保留。
 
@@ -475,17 +475,81 @@ node vanilla\run_vanilla_spec.js specs\auto_add4.json --base 4000,80,3000
 共同点是**贪心 A* 没有前瞻**：它只保证当前一步合法，不知道在终点旁边落一格
 会让终点以后不可达。标准解法是协商式布线（PathFinder）：把「占用别人的终点
 邻格 / 敏感格」变成可支付的代价，允许临时重叠，再用多轮迭代把重叠压回零。
-它会改变所有自动板的几何，必须连同七段译码器与 3/4 位加法器一起重新验收，
-因此作为独立里程碑，不和已经验收的板子混在一起。
+当时把它列为独立里程碑；本轮已完成，并且只在正常布局与拆线重布全部失败后
+才启用，避免改变已验收板子的几何。
 
-复现（打印每个失败汇点的四邻）：
+#### 实现
+
+- **触发边界。** `build_with_config` 跑完某个配置的正常独占路由与拆线重布后，
+  仅在 `!net.sequential && net.gates.len() > 48 && cfg.linear &&
+  estimated_area(net, &cfg) <= 80_000` 时调用 `negotiate_routes`。正常布局成功
+  的板子不会进入这个分支。
+- **软冲突代价。** `SoftCosts::penalty` 把同格同层、同格相邻层、同层 4 邻格、
+  相邻层 4 邻格以及二层桥支撑石对下层斜向台阶的占用都折算为代价；权重乘
+  `present_weight`，再叠加历史拥塞代价。别的网络的线不再是硬墙，因此当前
+  网络可以从上面跨过或暂时贴边通过。
+- **历史拥塞与迭代。** `MAX_ITERATIONS = 150`、`INITIAL_PRESENT = 2`、
+  `PRESENT_CAP = 1024`；每轮把冲突格的历史代价增加 `present_weight`，只重布
+  仍冲突的网络，并把 `present_weight` 按 `(w × 3 / 2).max(w + 1)` 增大。每轮
+  开始时先把本网络旧占用从全局占用表移走，再以剩余占用作为“其他网络”。
+- **零冲突后的物化与复核。** 冲突格数为 0 时，把全部路径落到真实网格，插入
+  中继器，补齐支撑与红石线形状，再跑 `audit_nets` 与 `PhysicalGrid::verify`；
+  两者都为空才返回。若物化后审计失败，给受影响网络的路径格加历史代价并
+  加扰动，下一轮换路径重来。
+- **无环树形布线。** 在协商模式下 `route_tree_checked` 改走
+  `route_tree_acyclic`：每个汇点从当前已连通树做多源 A*，新支路除挂接格外
+  不得接触树、预置的 `own` 或自己；树的物理连接必须无环，否则树中继器延迟
+  会形成常亮自锁环。每个新节点的父状态记在 `tree_parent`，返回的是**源点到
+  汇点的完整路径**，而不是从挂接点出发的支路。
+- **不改变已验收板子。** 用小设计的正常路径重建并逐块比较：`add3`（431×4×18）、
+  `add4`（791×4×46）、`deco45`（751×4×29）、`seven_seg`（687×4×146）的方块
+  列表与尺寸都与改造前完全一致；`adder3.rf` 以相同输入参数重建的 `.schem` SHA256
+  也与改动前一致（`656EF64401E07A0232CF6E16BD08F2D22D043499B907B0BA97F18A464EC39D09`）。
+
+#### 收尾时修掉的两个树布线缺陷
+
+1. **中继器距离从挂接点重新计数。** 旧版 `route_tree_acyclic` 返回从树挂接点
+   出发的支路路径，`insert_repeaters` 对每条支路从 `full = 0` 重新算距离，
+   漏掉上游主干已消耗的功率。`neg8c` 板因此 `audit` 通过但全输出 false：
+   `a[0]` 网络在 `D(43,4)` 只剩功率 8，到 `D(51,4)` 前连续 11 格没有中继器，
+   功率降到 0。改为沿 `tree_parent` 回溯整条源点→汇点路径后，中继器按累计
+   距离插入。
+2. **共享主干上的中继器替换切断分叉。** 两条路径共享树干时，后一条路径可能
+   在分叉点或已有中继器旁边再放中继器，替换后切断另一条支路。`insert_tree_
+   repeaters_acyclic` 要求替换点前后仍是红石线，且 `has_extra_wire_neighbor`
+   按物理连接规则检查同层/换层的额外红石线或中继器邻格；只有度数为 2 的
+   直线格才允许换中继器，分支点一律保留红石线。
+
+#### 结果与复现
+
+- 默认 `auto`（不设任何环境变量）在正常布局全部失败后，协商式布线在折叠线性配置上
+  **46 轮收敛**，得到 **177×4×211、35 983 方块**的板子；`audit_nets` 与 `verify`
+  均为空。完整默认 `auto` 构建耗时 1954 s（约 32.6 分钟）；用同一输入参数
+  `examples/adder8.rf` 重建的输出与 `neg8g.schem` 字节一致，SHA256 为
+  `379C98680B5CFCDFD109FBA7B17B50D2E3A2A099BE317797F05BF6BE605076F7`。
+- 按下方复现命令从 `redforge` 用 `..\redforge\examples\adder8.rf` 重建
+  harness 产物耗时 1905 s（约 31.8 分钟）：`schems/auto_add8.schem`
+  （SHA256 `A6377159DA64978A8B2DCB97BC29803C4D44159FAAA88E71A72A25E0686B0E74`）
+  与验收时的板子逐格几何一致（177×4×211、35 983 方块），仅
+  `Metadata.Description` 里的输入路径字符串不同。
+- 离线 `vanilla/sim_strict.js`：1024 个全覆盖边界/随机用例 **1024/1024**（1823 s）；
+  harness 随附的 64 例代表性用例 **64/64**（最终产物 128 s）。
+- 官方 Minecraft 1.20.4（RCON，`--base 7000,80,3000`）：64 例 **64/64**（2057.6 s，约 34.3 分钟；在几何一致的验收板上运行）。
+- 重建与复现：
 
 ```powershell
-$env:RF_DEBUG_BUILD="1"; $env:RF_LAYOUT="layered"
+cd redforge
 cargo run -q --release -p redforge-core --example physical_from_dsl -- `
-  examples/adder8.rf out\add8.schem out\add8.json
-#   attempt 0 failed at net [146] Gate(129) src (819, 8) goals [(878, 23)] ...
-#     goal (878, 23) own=true bridge-over=- around: (879,23)=repeater/-/B ...
+  ..\redforge\examples\adder8.rf ..\redstone-harness\schems\auto_add8.schem `
+  ..\redstone-harness\specs\auto_add8.json
+node ..\redstone-harness\vanilla\gen_add8_cases.js ..\redstone-harness\specs\auto_add8.json
+cd ..\redstone-harness
+node vanilla\sim_strict.js specs\auto_add8.json
+node vanilla\run_vanilla_spec.js specs\auto_add8.json --base 7000,80,3000
 ```
+
+`auto_add8.json` 由 `physical_from_dsl` 生成后，必须再跑
+`vanilla/gen_add8_cases.js` 填入 64 个验收用例：构建器只为输入数 ≤12 的设计
+自动展开全真值表，17 输入的 8 位加法器需要代表性抽样。
 
 

@@ -25,7 +25,8 @@ use crate::bitblast::{BitDesign, BitDriver, BitGate, BitOp};
 
 use super::cells::{CellInstance, CellTemplate};
 use super::route::{
-    insert_tree_repeaters, place_route, route_tree_checked, RouteNode, RouteOptions,
+    insert_tree_repeaters, insert_tree_repeaters_acyclic, place_route, route_state_decode,
+    route_state_index, route_tree_checked, RouteNode, RouteOptions, SoftCosts, MAX_LEVEL,
 };
 use super::{BlockPos, Dir4, PhysicalBlock, PhysicalGrid, Shape};
 
@@ -639,6 +640,15 @@ impl Built {
     }
 }
 
+/// 一条待布线网络：驱动源、已占端口格与全部汇点。
+struct NetRoute {
+    sig: Signal,
+    source: (u32, u32),
+    own: Vec<(u32, u32)>,
+    goals: Vec<(u32, u32)>,
+    span: u32,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct BuildConfig {
     pitch_x: u32,
@@ -1014,6 +1024,9 @@ fn configs_for(net: &NandNetlist, strategy: LayoutStrategy) -> Vec<BuildConfig> 
 /// 大组合设计的门槛：超过后 Auto 按估算板面排序，优先跑折叠布局。
 const LARGE_COMBINATIONAL_GATES: usize = 48;
 
+/// 协商式布线兜底只尝试估算面积不超过该值的紧凑配置。
+const NEGOTIATE_MAX_AREA: u64 = 80_000;
+
 /// Auto 模式下超过这个估算宽度就不再尝试：A* 在几千格宽的空板上几乎不可能
 /// 在合理时间内布通。1024 仍能容纳 8 位加法器的宽行距分层布局（约 600 格宽），
 /// 同时挡掉 32 位加法器那种两三千格宽的单行板。
@@ -1064,6 +1077,256 @@ fn estimated_bounds(net: &NandNetlist, cfg: &BuildConfig) -> (u64, u64) {
         .unwrap_or(0)
         .saturating_sub(1);
     (max_col, max_rows)
+}
+
+/// 某个状态是否与“其他网络”的占用冲突（与 [`SoftCosts::penalty`] 同口径）。
+fn state_conflicts_with_other(
+    width: u32,
+    depth: u32,
+    x: u32,
+    z: u32,
+    level: u8,
+    mut other: impl FnMut(u32, u32, u8) -> bool,
+) -> bool {
+    if other(x, z, level) {
+        return true;
+    }
+    if level > 0 && other(x, z, level - 1) {
+        return true;
+    }
+    if level < MAX_LEVEL && other(x, z, level + 1) {
+        return true;
+    }
+    let neighbors = [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)];
+    for (dx, dz) in neighbors {
+        let nx = x as i64 + dx as i64;
+        let nz = z as i64 + dz as i64;
+        if nx < 0 || nz < 0 || nx >= width as i64 || nz >= depth as i64 {
+            continue;
+        }
+        let (nx, nz) = (nx as u32, nz as u32);
+        if other(nx, nz, level) {
+            return true;
+        }
+        if level < MAX_LEVEL && other(nx, nz, level + 1) {
+            return true;
+        }
+        if level > 0 && other(nx, nz, level - 1) {
+            return true;
+        }
+    }
+    if level == MAX_LEVEL && other(x, z, 0) {
+        for (dx, dz) in neighbors {
+            let nx = x as i64 + dx as i64;
+            let nz = z as i64 + dz as i64;
+            if nx < 0 || nz < 0 || nx >= width as i64 || nz >= depth as i64 {
+                continue;
+            }
+            if other(nx as u32, nz as u32, 1) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 协商式布线（PathFinder）兜底：独占式贪心 + 拆线失败后再试。
+///
+/// 所有网络先允许“软冲突”同时存在：别的网络的占用不再直接禁止当前路径，
+/// 而是按冲突格数收即时代价；每轮统计仍然冲突的格并累积历史拥塞代价，直到
+/// 冲突归零再物化到真实网格、复核并返回。只在正常配置全部失败后调用，因此
+/// 不改变已验收板子的几何。
+fn negotiate_routes(
+    base: &PhysicalGrid,
+    routes: &[NetRoute],
+    blocked: &HashSet<(u32, u32)>,
+    width: u32,
+    depth: u32,
+    debug_build: bool,
+) -> Option<PhysicalGrid> {
+    const MAX_ITERATIONS: usize = 150;
+    const INITIAL_PRESENT: u32 = 2;
+    const PRESENT_CAP: u32 = 1024;
+
+    let states = width as usize * depth as usize * (MAX_LEVEL as usize + 1);
+    let mut usage = vec![0u16; states];
+    let mut history = vec![0u32; states];
+
+    // 每条网络的终点格先作为虚拟占用计入（终点只属于它自己的网络）。
+    let mut goal_states: Vec<HashSet<usize>> = Vec::with_capacity(routes.len());
+    let mut occ: Vec<HashSet<usize>> = Vec::with_capacity(routes.len());
+    for route in routes {
+        let goals: HashSet<usize> = route
+            .goals
+            .iter()
+            .map(|&(x, z)| route_state_index(width, x, z, 0))
+            .collect();
+        for &s in &goals {
+            usage[s] = usage[s].saturating_add(1);
+        }
+        occ.push(goals.clone());
+        goal_states.push(goals);
+    }
+
+    let spans: Vec<u32> = routes.iter().map(|r| r.span).collect();
+    let source_x: Vec<u32> = routes.iter().map(|r| r.source.0).collect();
+    let sink_count: Vec<usize> = routes.iter().map(|r| r.goals.len()).collect();
+    let mut present_weight = INITIAL_PRESENT;
+    let mut jitter = 0u32;
+    let mut paths_all: Vec<Vec<Vec<RouteNode>>> = vec![Vec::new(); routes.len()];
+    // 第一轮所有网络都要布；之后只重布仍在冲突里的网络，迭代成本随冲突数下降。
+    let mut dirty: Vec<usize> = (0..routes.len()).collect();
+
+    for iteration in 0..MAX_ITERATIONS {
+        let order = route_order(routes.len(), iteration, &spans, &source_x, &sink_count);
+        let penalty: Vec<(u32, u32, u32)> = Vec::new();
+        for &ri in &order {
+            if !dirty.contains(&ri) {
+                continue;
+            }
+            let route = &routes[ri];
+            // 先把自己的旧占用从全局表里拿掉，剩下的就是“其他网络”。
+            for &s in &occ[ri] {
+                usage[s] = usage[s].saturating_sub(1);
+            }
+            let own: HashSet<(u32, u32)> = route.own.iter().copied().collect();
+            let owned: HashSet<(u32, u32, u8)> = own.iter().map(|&(x, z)| (x, z, 0)).collect();
+            let soft = SoftCosts {
+                width,
+                depth,
+                usage: &usage,
+                history: &history,
+                present_weight,
+            };
+            let opts = RouteOptions {
+                width,
+                depth,
+                own: &own,
+                owned: &owned,
+                blocked,
+                row_penalty: &penalty,
+                jitter,
+                soft: Some(&soft),
+            };
+            let mut local = base.clone();
+            match route_tree_checked(&mut local, &opts, route.source, &route.goals) {
+                Ok(paths) => {
+                    let mut new_occ: HashSet<usize> = goal_states[ri].clone();
+                    for path in &paths {
+                        for node in path {
+                            new_occ.insert(route_state_index(width, node.x, node.z, node.level));
+                        }
+                    }
+                    for &s in &new_occ {
+                        usage[s] = usage[s].saturating_add(1);
+                    }
+                    occ[ri] = new_occ;
+                    paths_all[ri] = paths;
+                }
+                Err(goal) => {
+                    if debug_build {
+                        eprintln!(
+                            "  negotiate iter {iteration}: net [{ri}] {:?} unroutable on base (goal {:?})",
+                            route.sig, goal
+                        );
+                    }
+                    return None;
+                }
+            }
+        }
+
+        // 统计冲突并累积历史拥塞代价。冲突是双向扫描的：A 的格看见 B 时给
+        // A 记一笔，B 的格也会看见 A，所以两侧的冲突格都会涨历史代价。
+        let history_inc = present_weight;
+        let mut conflict_cells = 0usize;
+        let mut conflict_nets: HashSet<usize> = HashSet::new();
+        for (ri, occ_ri) in occ.iter().enumerate() {
+            for &s in occ_ri {
+                let (x, z, level) = route_state_decode(width, s);
+                let other = |nx: u32, nz: u32, nl: u8| -> bool {
+                    let t = route_state_index(width, nx, nz, nl);
+                    let u = usage[t] as usize;
+                    let own_here = usize::from(occ_ri.contains(&t));
+                    u > own_here
+                };
+                if state_conflicts_with_other(width, depth, x, z, level, other) {
+                    history[s] = history[s].saturating_add(history_inc);
+                    conflict_cells += 1;
+                    conflict_nets.insert(ri);
+                }
+            }
+        }
+
+        if conflict_cells == 0 {
+            let audit_input: Vec<NetEndpoints<'_>> = routes
+                .iter()
+                .map(|r| (r.source, r.goals.as_slice()))
+                .collect();
+            let mut trial = base.clone();
+            for paths in &paths_all {
+                for path in paths {
+                    place_route(&mut trial, path);
+                }
+                insert_tree_repeaters_acyclic(&mut trial, paths);
+            }
+            trial.support_floor();
+            trial.refresh_dust_shapes();
+            let audits = audit_nets(&trial, &audit_input);
+            let physical_errors = trial.verify();
+            if audits.is_empty() && physical_errors.is_empty() {
+                if debug_build {
+                    eprintln!("  negotiate converged in {} iterations", iteration + 1);
+                }
+                return Some(trial);
+            }
+            if debug_build {
+                eprintln!(
+                    "  negotiate iter {iteration}: zero conflicts but audit={} verify={} (first audit: {:?}, first error: {:?})",
+                    audits.len(),
+                    physical_errors.len(),
+                    audits.first().map(|a| (a.net, a.goal, a.shorted_with)),
+                    physical_errors.first(),
+                );
+                for a in audits.iter().take(40) {
+                    eprintln!(
+                        "    audit net={} goal={:?} shorted={:?}",
+                        a.net, a.goal, a.shorted_with
+                    );
+                }
+            }
+            // 物化后仍连通/结构有问题的网络：给它们的路径格加历史代价，
+            // 下一轮换一条路；没有具体网络时（纯结构错误）推动全体重布。
+            let mut affected: HashSet<usize> = audits.iter().map(|a| a.net).collect();
+            if affected.is_empty() {
+                affected.extend(0..routes.len());
+            }
+            for &ri in &affected {
+                for &s in &occ[ri] {
+                    history[s] = history[s].saturating_add(history_inc.saturating_mul(2));
+                }
+            }
+            dirty = affected.into_iter().collect();
+            dirty.sort_unstable();
+            jitter = jitter.wrapping_add(1);
+            present_weight = present_weight.saturating_add(1).min(PRESENT_CAP);
+            continue;
+        }
+        if debug_build && (iteration < 8 || iteration % 5 == 0 || conflict_cells <= 6) {
+            let mut nets: Vec<usize> = conflict_nets.iter().copied().collect();
+            nets.sort_unstable();
+            eprintln!(
+                "  negotiate iter {iteration}: {conflict_cells} conflict cells, {} nets {:?}, present_weight={present_weight}",
+                nets.len(),
+                if nets.len() <= 12 { format!("{nets:?}") } else { String::new() },
+            );
+        }
+        dirty = conflict_nets.into_iter().collect();
+        dirty.sort_unstable();
+        present_weight = ((present_weight * 3) / 2)
+            .max(present_weight.saturating_add(1))
+            .min(PRESENT_CAP);
+    }
+    None
 }
 
 fn build_with_config(
@@ -1353,13 +1616,6 @@ fn build_with_config(
     nets.sort_by_key(|(sig, _)| *sig);
 
     // 每条网络：驱动源 + 全部汇点（汇点各自已占的端口格）。
-    struct NetRoute {
-        sig: Signal,
-        source: (u32, u32),
-        own: Vec<(u32, u32)>,
-        goals: Vec<(u32, u32)>,
-        span: u32,
-    }
     let mut routes: Vec<NetRoute> = Vec::with_capacity(nets.len());
     for (sig, sinks) in nets {
         let source = source_of(&gates, &inputs, sig);
@@ -1486,6 +1742,7 @@ fn build_with_config(
                 // 第 0 轮不加扰动，保持小设计的既有结果；之后每轮换一种
                 // 等长路径偏好，给死锁留出回旋余地。
                 jitter: attempt as u32,
+                soft: None,
             };
             match route_tree_checked(&mut trial, &opts, route.source, &route.goals) {
                 Ok(paths) => {
@@ -1699,6 +1956,28 @@ fn build_with_config(
                 }
                 break;
             }
+        }
+    }
+
+    // 协商式布线迭代很贵：只对板面紧凑的折叠配置启用。分层配置即使估算
+    // 面积不大，实际布线也要遍历 3 层状态空间，单轮就比折叠板慢一个量级；
+    // 折叠线性布局只有 3.5~4 万格，实测 46 轮收敛。正常尝试仍然先跑完，
+    // 不改变已验收板子。
+    if !net.sequential
+        && net.gates.len() > LARGE_COMBINATIONAL_GATES
+        && cfg.linear
+        && estimated_area(net, &cfg) <= NEGOTIATE_MAX_AREA
+    {
+        if debug_build {
+            eprintln!("  normal attempts exhausted, trying negotiated routing");
+        }
+        if let Some(grid) = negotiate_routes(&base, &routes, &blocked, width, depth, debug_build) {
+            return Ok(Built {
+                nand_cells: gates.len(),
+                grid,
+                inputs,
+                outputs,
+            });
         }
     }
 
