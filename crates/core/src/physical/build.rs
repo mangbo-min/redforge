@@ -1080,7 +1080,7 @@ fn estimated_bounds(net: &NandNetlist, cfg: &BuildConfig) -> (u64, u64) {
 }
 
 /// 某个状态是否与“其他网络”的占用冲突（与 [`SoftCosts::penalty`] 同口径）。
-fn state_conflicts_with_other(
+pub(crate) fn state_conflicts_with_other(
     width: u32,
     depth: u32,
     x: u32,

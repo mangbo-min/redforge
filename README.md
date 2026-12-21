@@ -15,6 +15,8 @@
 > **16/16**；151 门七段译码器 **16/16**（687×4×146、3.9 万方块，见 §7.1）；
 > 3 位加法器 **64/64**、4 位加法器 **256/256**；8 位加法器 **64/64**
 > （177×4×211、35 983 方块，默认 `auto` 的协商式布线兜底，见 §7.2）。
+> P3 4×4 单色点阵屏（独立帧缓冲 + 扫描显示控制器）在 MCHPRS 与官方 1.20.4
+> 均 **2/2** 通过（143×4×167、10 781 方块，见 §7.3）。
 >
 > 边界：异步复位 + 自反馈的复位轨在贪心 A* 下可能布出短路，2 位计数器在现有线性
 > 布局下布不通。这些是真实布线边界，已写入技术报告。
@@ -349,6 +351,39 @@ node vanilla\run_vanilla_spec.js specs/auto_seven_seg.json --base 5000,80,3000
 原版语义处理中继器锁定与强充能，所以能在跑真机之前就复现「布通但值错」。
 `SIM_LOCK=0` / `SIM_STRONG=0` 可以关掉对应语义做对照。
 
+### P3 点阵屏：4×4 帧缓冲 + 扫描控制器
+
+P3 是独立显示子系统，主电路只通过写总线改显存，扫描刷新由模块内部完成：
+`clk`、`rst`、`we`、`addr[1:0]`、`data[3:0]` 共 9 个输入，16 盏红石灯输出；
+16 个像素瓦片用中继器锁存器搭成 4×4 显存 + 4×4 显示锁存，2 位 Johnson 计数器
+逐行扫描（`00→01→11→10` 对应 row0..3）。`rst=1` 的 `clk` 上升沿同步清零计数器
+到 `row0`。写总线时序为：`we=0` 时放好 `addr/data`，拉高 `we=1` 写入，再拉低
+`we=0` 锁存；`we=1` 期间不能改地址/数据。
+
+实现上复用协商式布线，并新增 `PhysicalGrid::verify_with_allowed_locks`：只放行
+阵列里 72 个刻意的中继器锁定坐标，其他位置锁定仍是构建错误。从级 DFF 用
+`strobe = clk & dly2` 选通脉冲避开下降沿穿透。官方 1.20.4 实测从 `clk` 上升沿
+到最远像素灯稳定约 120 tick，所以验收 spec 每步用 200 tick（10 秒）；这是当前
+布局/布线的真实延迟边界。
+
+```powershell
+# 生成板子与时序 spec
+cargo run --release -p redforge-core --example dot_matrix -- `
+  ..\redstone-harness\schems\dot_matrix_4x4.schem `
+  ..\redstone-harness\specs\dot_matrix_4x4.json
+
+# MCHPRS 快速回归（需要一个干净的 plot）
+cd ..\redstone-harness
+$env:RF_ORIGIN = "612,80,612"
+node run_spec.js specs\dot_matrix_4x4.json
+
+# 官方 1.20.4 最终裁决
+node vanilla\run_vanilla_spec.js specs\dot_matrix_4x4.json --base 8000,80,3000
+```
+
+细节见 [P3 技术报告](docs/technical-report-p3.md) 与
+[ADR-0010](docs/adr/0010-dot-matrix.md)。
+
 ## 多文件工程（M5-b）
 
 一个工程可以拆成多个 `.rf` 文件，每个文件放一个或多个 `module`。编译器按文件名
@@ -558,6 +593,9 @@ node vanilla\features.js
       8 位加法器、46/151 门译码器均已布通并通过官方 1.20.4 验收（技术报告 §7.1、§7.2）
 - [x] M6 MCP Server + AI 集成：编译、映射、布局、验证、导出、harness 已暴露为
       MCP 工具，AI 可以写 DSL、读诊断、跑原版验收并自动修复（v0.2.0-m6）
+- [x] P3 点阵屏（4×4 单色版）：自带 4×4 帧缓冲与 Johnson 扫描显示控制器，
+      写总线 `addr/data/we` + 同步 `rst`，MCHPRS 与官方 1.20.4 均 2/2
+      （143×4×167、10 781 方块）
 
 ## 设计文档
 
@@ -570,6 +608,7 @@ node vanilla\features.js
 - [M5-a 图形工作台技术报告](docs/technical-report-m5a.md)
 - [M5-b 多文件工程技术报告](docs/technical-report-m5b.md)
 - [M6 MCP Server 技术报告](docs/technical-report-m6.md)
+- [P3 点阵屏技术报告](docs/technical-report-p3.md)
 - [v0.2.0-m6 发布说明](docs/announcement-v0.2.0-m6.md)
 - [MCP 使用指南](docs/mcp.md)
 - [LSP 语言服务](docs/lsp.md)
@@ -578,6 +617,7 @@ node vanilla\features.js
 - [ADR-0007 本地 Web 工作台](docs/adr/0007-local-web-studio.md)
 - [ADR-0008 MCP Server](docs/adr/0008-mcp-server.md)
 - [ADR-0009 LSP Server](docs/adr/0009-lsp-server.md)
+- [ADR-0010 P3 点阵屏](docs/adr/0010-dot-matrix.md)
 - [架构决策记录](docs/adr/)
 - 完整方案书见桌面 `红石专用代码编辑器开发方案书_v1.0.docx`
 

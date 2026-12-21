@@ -17,13 +17,14 @@
 //! 坐标约定：本模块的 `y` 是竖直方向，`(x, z)` 是水平面，和 `.schem` 的
 //! Width/Height/Length 直接对应。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::export::{sponge_bytes, BlockState, ExportError, ExportOptions, VoxelGrid};
 
 pub mod adder;
 pub mod build;
 pub mod cells;
+pub mod dot_matrix;
 pub mod route;
 pub mod sim;
 
@@ -416,6 +417,13 @@ impl PhysicalGrid {
 
     /// 结构自检：支撑、附着、形状。
     pub fn verify(&self) -> Vec<PhysicalError> {
+        self.verify_with_allowed_locks(&BTreeSet::new())
+    }
+
+    /// 与 [`Self::verify`] 相同，但放行 `allowed` 中刻意使用侧向锁定作为存储
+    /// 单元的中继器（点阵屏的显存/显示锁存阵列）。其余位置一旦出现锁定对
+    /// 仍然报错，避免布线意外锁死中继器被这里掩盖。
+    pub fn verify_with_allowed_locks(&self, allowed: &BTreeSet<BlockPos>) -> Vec<PhysicalError> {
         let mut errors = Vec::new();
         for (pos, block) in &self.blocks {
             match block {
@@ -479,7 +487,9 @@ impl PhysicalGrid {
                             ..
                         }) = self.get(other_pos)
                         {
-                            if repeaters_lock(*pos, *facing, other_pos, *other_facing) {
+                            if repeaters_lock(*pos, *facing, other_pos, *other_facing)
+                                && !allowed.contains(pos)
+                            {
                                 errors.push(PhysicalError::LockedRepeater {
                                     pos: *pos,
                                     other: other_pos,
@@ -863,6 +873,19 @@ mod tests {
         // 布线器落子前必须能问出同样的答案。
         assert!(grid.repeater_lock_conflict(BlockPos::new(2, 1, 1), Dir4::North));
         assert!(!grid.repeater_lock_conflict(BlockPos::new(4, 1, 2), Dir4::West));
+        // 只有显式放行的锁定对才被忽略（点阵屏存储阵列用）。
+        let allowed: BTreeSet<BlockPos> = [BlockPos::new(2, 1, 2), BlockPos::new(2, 1, 1)]
+            .into_iter()
+            .collect();
+        assert!(!grid
+            .verify_with_allowed_locks(&allowed)
+            .iter()
+            .any(|e| matches!(e, PhysicalError::LockedRepeater { .. })));
+        let wrong: BTreeSet<BlockPos> = [BlockPos::new(3, 1, 2)].into_iter().collect();
+        assert!(grid
+            .verify_with_allowed_locks(&wrong)
+            .iter()
+            .any(|e| matches!(e, PhysicalError::LockedRepeater { .. })));
     }
 
     #[test]
