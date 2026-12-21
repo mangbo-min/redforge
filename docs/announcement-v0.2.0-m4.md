@@ -93,7 +93,7 @@ cargo build --release
 cargo run -p redforge-cli -- physical examples/counter1.rf -o counter1.schem
 ```
 
-许可证仍是 MIT。项目由 **AI 辅助建设**。
+许可证为 MITNC-1.0（MIT + NO CLAUDE）。项目由 **AI 辅助建设**。
 
 ---
 

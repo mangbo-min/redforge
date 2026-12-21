@@ -2,7 +2,7 @@
 name = "redforge-core"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "RedForge 红石 DSL 前端：词法、语法、语义、网表 IR"
 
 [lib]
