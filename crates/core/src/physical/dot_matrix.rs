@@ -27,6 +27,10 @@
 //!   AND(hi{k}, disp_en)`，选通期间所有显示锁存强制锁闭，等计数器与译码稳定
 //!   后再打开被选中的行；DFF 的 `lock_b` 另经 4 级反相缓冲延迟，保证消隐
 //!   先于计数位变化生效。
+//! * 低延迟平面布局：像素按上下/左右各拆成两半，控制器带插在中间；每行在
+//!   中央通道放显示左/右与写入左/右四个局部行选通门，数据拉杆分布到各列
+//!   上方，控制/地址拉杆放在中央空隙，把 16×16 验收步长从 800 tick 压到
+//!   400 tick。
 //!
 //! 为什么用这个结构：
 //!
@@ -48,10 +52,13 @@
 //! bits at once, the 16×16 display latches are blanked by `disp_en` (a
 //! stretched strobe from a 14-stage inverter chain, NAND-gated into
 //! `hi{k}_g`) while the counter and decoders settle; the DFF `lock_b` path
-//! has a 4-inverter delay buffer so blanking always asserts first. The
-//! external interface stays a simple `clk/rst/we + addr/data` bus; all
-//! scanning and lamp driving happen inside the module. Both boards export
-//! Sponge `.schem` and Litematica `.litematic`.
+//! has a 4-inverter delay buffer so blanking always asserts first. A split
+//! top/bottom × left/right pixel floorplan with a central controller band and
+//! local display/write row decoders in the central corridor brings the 16×16
+//! acceptance step down from 800 to 400 ticks. The external interface stays a
+//! simple `clk/rst/we + addr/data` bus; all scanning and lamp driving happen
+//! inside the module. Both boards export Sponge `.schem` and Litematica
+//! `.litematic`.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -86,8 +93,23 @@ const BOARD_DEPTH: u32 = 190;
 /// 16×16 左上角像素瓦片的锚点。
 const MATRIX_X_16: u32 = 24;
 const MATRIX_Z_16: u32 = 16;
-/// 16×16 板面尺寸。像素阵列占上方约 270×260，控制器在下方。
-const BOARD_WIDTH_16: u32 = 304;
+/// 16×16 的像素间距：16 格在 7×5 瓦片后仍留下布线通道，同时配合上下/左右
+/// 分半布局把最远行选通走线压到旧布局的一半左右。
+/// 16×16 pixel pitch: 16 leaves routing channels around each 7×5 tile and
+/// the split top/bottom × left/right floorplan roughly halves the longest
+/// row-select route.
+const ROW_PITCH_16: u32 = 16;
+const COL_PITCH_16: u32 = 16;
+/// 左右两半像素之间的中央通道：容纳每行 4 个行选通/写选通译码门
+/// （显示左/右、写入左/右）以及 4 个按四分之一阵列分布的高两位门控门。
+/// Central corridor between the pixel halves: four local row/write NANDs per
+/// row (display/write × left/right) plus four quadrant high-pair gate ANDs.
+const CORRIDOR_16: u32 = 64;
+/// 控制器带插入上下两半像素之间，使扫描/预译码到最远行的距离约 180 格。
+/// The controller band sits between the two pixel halves, ~180 from any row.
+const BOTTOM_ROWS_Z_16: u32 = 286;
+/// 16×16 板面尺寸。
+const BOARD_WIDTH_16: u32 = 352;
 const BOARD_DEPTH_16: u32 = 420;
 
 /// 一个输入端口位（拉杆和它驱动的源红石线格）。
@@ -252,8 +274,8 @@ struct Builder {
     pixels: Vec<MatrixPixel>,
     rows: usize,
     cols: usize,
-    matrix_x: u32,
-    matrix_z: u32,
+    row_z: Vec<u32>,
+    col_x: Vec<u32>,
     width: u32,
     depth: u32,
     matrix: Vec<Vec<usize>>,
@@ -261,6 +283,19 @@ struct Builder {
 
 impl Builder {
     fn new(rows: usize, cols: usize, width: u32, depth: u32, matrix_x: u32, matrix_z: u32) -> Self {
+        let row_z = (0..rows as u32).map(|r| matrix_z + r * ROW_PITCH).collect();
+        let col_x = (0..cols as u32).map(|c| matrix_x + c * COL_PITCH).collect();
+        Self::with_axes(rows, cols, width, depth, row_z, col_x)
+    }
+
+    fn with_axes(
+        rows: usize,
+        cols: usize,
+        width: u32,
+        depth: u32,
+        row_z: Vec<u32>,
+        col_x: Vec<u32>,
+    ) -> Self {
         Self {
             grid: PhysicalGrid::new(),
             blocked: HashSet::new(),
@@ -270,8 +305,8 @@ impl Builder {
             pixels: Vec::new(),
             rows,
             cols,
-            matrix_x,
-            matrix_z,
+            row_z,
+            col_x,
             width,
             depth,
             matrix: vec![vec![0; cols]; rows],
@@ -390,8 +425,8 @@ impl Builder {
 
     /// 在 `(ax, az)` 放一个单像素：显存锁存 + 显示锁存 + 馈线 + 红石灯。
     fn pixel_tile(&mut self, row: usize, col: usize) {
-        let ax = self.matrix_x + col as u32 * COL_PITCH;
-        let az = self.matrix_z + row as u32 * ROW_PITCH;
+        let ax = self.col_x[col];
+        let az = self.row_z[row];
 
         // 显存锁存 Rv：西进东出，北侧锁存。
         self.grid
@@ -445,8 +480,14 @@ impl Builder {
         self.matrix[row][col] = index;
 
         self.define_sink(&input_net("data", col), d_v, &[]);
-        self.define_sink(&format!("lock_v{row}"), lock_v, &[]);
-        self.define_sink(&format!("lock_d{row}"), lock_d, &[]);
+        if self.cols == COLS_16 {
+            let side = if col < COLS_16 / 2 { "l" } else { "r" };
+            self.define_sink(&format!("lock_v{side}{row}"), lock_v, &[]);
+            self.define_sink(&format!("lock_d{side}{row}"), lock_d, &[]);
+        } else {
+            self.define_sink(&format!("lock_v{row}"), lock_v, &[]);
+            self.define_sink(&format!("lock_d{row}"), lock_d, &[]);
+        }
     }
 
     /// 主从两级的边沿 DFF（两个中继器锁存单元）。
@@ -650,8 +691,6 @@ fn negotiate_routes(
     const INITIAL_PRESENT: u32 = 2;
     const PRESENT_CAP: u32 = 1024;
 
-    let verbose = std::env::var_os("RF_ROUTE_VERBOSE").is_some();
-    let route_start = std::time::Instant::now();
     let states = width as usize * depth as usize * (MAX_LEVEL as usize + 1);
     let mut usage = vec![0u16; states];
     let mut history = vec![0u32; states];
@@ -738,11 +777,6 @@ fn negotiate_routes(
         let history_inc = present_weight;
         let mut conflict_cells = 0usize;
         let mut conflict_nets: HashSet<usize> = HashSet::new();
-        let mut per_net_conflicts: Vec<usize> = if verbose {
-            vec![0; nets.len()]
-        } else {
-            Vec::new()
-        };
         for (ri, occ_ri) in occ.iter().enumerate() {
             for &s in occ_ri {
                 let (x, z, level) = route_state_decode(width, s);
@@ -753,29 +787,8 @@ fn negotiate_routes(
                 if state_conflicts_with_other(width, depth, x, z, level, other) {
                     history[s] = history[s].saturating_add(history_inc);
                     conflict_cells += 1;
-                    if verbose {
-                        per_net_conflicts[ri] += 1;
-                    }
                     conflict_nets.insert(ri);
                 }
-            }
-        }
-        if verbose {
-            eprintln!(
-                "[route] iter {iteration}: dirty={} conflicts={conflict_cells} elapsed={:.1}s",
-                dirty.len(),
-                route_start.elapsed().as_secs_f64()
-            );
-            let mut ranked: Vec<usize> = (0..nets.len()).collect();
-            ranked.sort_unstable_by_key(|&i| std::cmp::Reverse(per_net_conflicts[i]));
-            let top: Vec<String> = ranked
-                .iter()
-                .take(12)
-                .filter(|&&i| per_net_conflicts[i] > 0)
-                .map(|&i| format!("{}={}", nets[i].name, per_net_conflicts[i]))
-                .collect();
-            if !top.is_empty() {
-                eprintln!("[route]   hot: {}", top.join(" "));
             }
         }
         last_conflicts = conflict_cells;
@@ -809,14 +822,6 @@ fn negotiate_routes(
                 .map(|(ri, _)| ri)
                 .collect();
             let physical_errors = trial.verify_with_allowed_locks(allowed_locks);
-            if verbose {
-                eprintln!(
-                    "[route]   materialized: disconnected={} physical_errors={} elapsed={:.1}s",
-                    disconnected.len(),
-                    physical_errors.len(),
-                    route_start.elapsed().as_secs_f64()
-                );
-            }
             if disconnected.is_empty() && physical_errors.is_empty() {
                 return Ok(trial);
             }
@@ -1075,24 +1080,48 @@ pub fn build_4x4() -> Result<DotMatrix, DotMatrixError> {
     })
 }
 
-/// 构建 16×16 点阵屏：256 个像素瓦片、4 位二进制行计数器和 16 路行/写译码。
+/// 构建 16×16 点阵屏（低延迟平面布局）。
 ///
-/// 像素阵列仍是 [`build_4x4`] 的两级中继器锁存瓦片，只是按 16×16 平铺；
-/// 控制器使用 4 位同步二进制计数器（Johnson 计数器要 16 行需要 8 个 DFF，
-/// 二进制计数只需 4 个 DFF + 译码门）。`rst` 在 `clk` 上升沿同步清零。
+/// 像素阵列在列方向拆成左右两半、在行方向拆成上下两半，控制器带放在中间；
+/// 每行在中央通道里放两组低有效行选通译码门（显示左/右各一，写左/右各一），
+/// 4 位计数器、预译码与消隐链集中在中央带内，并把数据拉杆分布到各列上方、
+/// 控制/地址拉杆放到中央空隙，缩短时钟、数据、消隐和行选通到像素的走线。
 ///
-/// Build the 16×16 display: 256 pixel tiles, a 4-bit synchronous binary row
-/// counter, and 16-way scan/write row decoders. The pixels reuse the same
-/// two-stage repeater-latch tile as [`build_4x4`]; `rst` clears the counter
-/// synchronously on a rising `clk` edge (row 0).
+/// Build the 16×16 display with a compact low-latency floorplan: pixels are
+/// split into left/right and top/bottom halves, the controller band sits in
+/// the middle, and each pixel row has local active-low display and write
+/// row-select decoders in the central corridor (one per 8-column half). The
+/// 4-bit counter, predecode, and blanking chain stay in the central band, while
+/// data levers sit above their columns and control/address levers sit in the
+/// central gap, shortening clock, data, blanking, and row-select routes.
 pub fn build_16x16() -> Result<DotMatrix, DotMatrixError> {
-    let mut b = Builder::new(
+    let mut row_z = Vec::with_capacity(ROWS_16);
+    for r in 0..ROWS_16 {
+        let z = if r < ROWS_16 / 2 {
+            MATRIX_Z_16 + r as u32 * ROW_PITCH_16
+        } else {
+            BOTTOM_ROWS_Z_16 + (r - ROWS_16 / 2) as u32 * ROW_PITCH_16
+        };
+        row_z.push(z);
+    }
+    let mut col_x = Vec::with_capacity(COLS_16);
+    let right_base = MATRIX_X_16 + (COLS_16 as u32 / 2) * COL_PITCH_16 + CORRIDOR_16;
+    for c in 0..COLS_16 {
+        let x = if c < COLS_16 / 2 {
+            MATRIX_X_16 + c as u32 * COL_PITCH_16
+        } else {
+            right_base + (c - COLS_16 / 2) as u32 * COL_PITCH_16
+        };
+        col_x.push(x);
+    }
+
+    let mut b = Builder::with_axes(
         ROWS_16,
         COLS_16,
         BOARD_WIDTH_16,
         BOARD_DEPTH_16,
-        MATRIX_X_16,
-        MATRIX_Z_16,
+        row_z.clone(),
+        col_x.clone(),
     );
 
     // ---------------------------------------------------------------
@@ -1106,35 +1135,93 @@ pub fn build_16x16() -> Result<DotMatrix, DotMatrixError> {
     }
 
     // ---------------------------------------------------------------
-    // 2. 输入拉杆：数据总线在左上，控制/地址在左中（靠近控制器）
-    // 2. Input levers: data bus at top-left, control/address near controller
+    // 2. 输入拉杆：每列数据拉杆放在该列正上方、控制器带上沿，
+    //    使数据总线到上下两半像素的竖向距离均衡；控制/地址拉杆排在
+    //    左右半区之间的中央空档，紧邻计数/译码核心。
+    // 2. Input levers: one data lever per column above its column at the top
+    //    of the controller band (balanced distance to both pixel halves), and
+    //    control/address levers in the central gap next to the counter core.
     // ---------------------------------------------------------------
-    for bit in 0..COLS_16 {
-        b.input_lever("data", bit, 8, 20 + bit as u32 * 6);
+    for (bit, x) in col_x.iter().enumerate() {
+        b.input_lever("data", bit, *x - 2, 136);
     }
-    let mut lever_z = 200;
-    let controls: [(&str, usize); 7] = [
-        ("clk", 0),
-        ("rst", 0),
-        ("we", 0),
-        ("addr", 0),
-        ("addr", 1),
-        ("addr", 2),
-        ("addr", 3),
+    let controls: [(&str, usize, u32); 7] = [
+        ("clk", 0, 162),
+        ("rst", 0, 150),
+        ("we", 0, 138),
+        ("addr", 0, 174),
+        ("addr", 1, 186),
+        ("addr", 2, 198),
+        ("addr", 3, 210),
     ];
-    for (name, bit) in controls {
-        b.input_lever(name, bit, 8, lever_z);
-        lever_z += 6;
+    for (name, bit, x) in controls {
+        b.input_lever(name, bit, x, 136);
+    }
+
+    let not_t = CellTemplate::not_wall();
+    let nand_t = CellTemplate::nand();
+    let and_t = CellTemplate::and_cell();
+
+    // 每行中央通道放四个局部行译码 NAND：显示左/右、写入左/右。
+    // 显示门与像素行同 z（输出直接对齐 lock_d）；写入门高 2 格对齐 lock_v。
+    // 高两位门控 AND 放在通道右沿、按四分之一阵列的 z 中心分布。
+    // Four local row-decode NANDs per row in the central corridor: display
+    // left/right and write left/right. Display gates align with pixel-row z
+    // (output at lock_d z); write gates sit two above (output at lock_v z).
+    // Quadrant high-pair gated ANDs sit along the corridor's right edge at
+    // each quadrant's vertical midpoint.
+    let lo_names = ["lo0", "lo1", "lo2", "q10"];
+    let alo_names = ["alo0", "alo1", "alo2", "alo3"];
+    let quad_z = [39u32, 103, 309, 373];
+    for k in 0..4u32 {
+        let hi = format!("hi{k}");
+        b.logic_gate(
+            &and_t,
+            (196, quad_z[k as usize]),
+            &format!("hi{k}_g"),
+            &[&hi, "disp_en"],
+        );
+    }
+    for r in 0..ROWS_16 {
+        let az = row_z[r];
+        let hi_disp = format!("hi{}_g", r / 4);
+        let lo_disp = lo_names[r % 4];
+        b.logic_gate(
+            &nand_t,
+            (148, az),
+            &format!("lock_dl{r}"),
+            &[&hi_disp, lo_disp],
+        );
+        b.logic_gate(
+            &nand_t,
+            (184, az),
+            &format!("lock_dr{r}"),
+            &[&hi_disp, lo_disp],
+        );
+        let hi_write = format!("we_hi{}", r / 4);
+        let lo_write = alo_names[r % 4];
+        b.logic_gate(
+            &nand_t,
+            (160, az - 4),
+            &format!("lock_vl{r}"),
+            &[&hi_write, lo_write],
+        );
+        b.logic_gate(
+            &nand_t,
+            (172, az - 4),
+            &format!("lock_vr{r}"),
+            &[&hi_write, lo_write],
+        );
     }
 
     // ---------------------------------------------------------------
-    // 3. 扫描计数器：4 位同步二进制计数器 + 统一选通脉冲
-    // 3. Scan counter: 4-bit synchronous binary counter + shared strobe
+    // 3. 扫描计数器：4 个 DFF 放在中央带上部，与门阵紧邻
+    // 3. Scan counter: four DFFs at the top of the central band
     // ---------------------------------------------------------------
-    let dff0 = b.dff_cell(48, 288);
-    let dff1 = b.dff_cell(80, 288);
-    let dff2 = b.dff_cell(112, 288);
-    let dff3 = b.dff_cell(144, 288);
+    let dff0 = b.dff_cell(72, 146);
+    let dff1 = b.dff_cell(104, 146);
+    let dff2 = b.dff_cell(136, 146);
+    let dff3 = b.dff_cell(168, 146);
     b.define_source("q0", dff0.q);
     b.define_source("q1", dff1.q);
     b.define_source("q2", dff2.q);
@@ -1149,180 +1236,128 @@ pub fn build_16x16() -> Result<DotMatrix, DotMatrixError> {
         b.define_sink(&clk, dff.lock_a, &[]);
     }
 
-    let not_t = CellTemplate::not_wall();
-    let nand_t = CellTemplate::nand();
-    let and_t = CellTemplate::and_cell();
-    // 控制器门阵留出布线通道：横向 20 格、纵向 12 格间距，避免 107 个门
-    // 的引脚与反馈线在 14×10 密网格里互相饿死。
-    let at = |col: u32, row: u32| (24 + col * 20, 306 + row * 12);
+    // ---------------------------------------------------------------
+    // 4. 计数器核心：四个 DFF 居中排布，时钟脉冲、反相/预译码、
+    //    写译码按关键路径由近到远布置。
+    //    - 直接由 clk 驱动的锁存脚/选通/移位链紧贴 DFF 下方；
+    //    - 扫描用 2→4 预译码放在中央通道左侧，输出到左右显示门都很短；
+    //    - 高两位预译码放在 hi_g 门附近，消隐链单行紧凑排布；
+    //    - 写地址译码放左侧，we_hi 居中，缩短写入行选通的竖向路径。
+    // 4. Counter core: four DFFs centered; clock pulse, inverters and
+    //    predecode, and write decode are placed by critical-path proximity.
+    // ---------------------------------------------------------------
+    b.logic_gate(&not_t, (140, 156), "nrst", &[&rst]);
 
-    // 第 0 行：复位/时钟选通/四个扫描位反相。
-    // DFF 的 `lock_b` 经过 4 级反相缓冲（保持极性、增加延迟），保证显示消隐
-    // 先于计数位变化生效，而不是让两条分支赛跑。
-    // Row 0: reset, clock strobe, and inverters for the four counter bits.
-    // The DFF lock_b path goes through a 4-inverter delay buffer so display
-    // blanking always asserts before any counter bit can move.
-    b.logic_gate(&not_t, at(0, 0), "nrst", &[&rst]);
-    b.logic_gate(&not_t, at(1, 0), "nclk", &[&clk]);
-    b.logic_gate(&not_t, at(2, 0), "dly1", &["nclk"]);
-    b.logic_gate(&not_t, at(3, 0), "dly2", &["dly1"]);
-    b.logic_gate(&and_t, at(4, 0), "strobe", &[&clk, "dly2"]);
-    b.logic_gate(&not_t, at(5, 0), "lock_b_sig", &["strobe"]);
-    b.logic_gate(&not_t, at(10, 0), "lock_b_b1", &["lock_b_sig"]);
-    b.logic_gate(&not_t, at(11, 0), "lock_b_b2", &["lock_b_b1"]);
-    b.logic_gate(&not_t, at(12, 0), "lock_b_b3", &["lock_b_b2"]);
-    b.logic_gate(&not_t, at(13, 0), "lock_b_b4", &["lock_b_b3"]);
+    let nq_x = [99u32, 133, 167, 201];
+    for (k, x) in nq_x.iter().enumerate() {
+        let q = format!("q{k}");
+        b.logic_gate(&not_t, (*x, 160), &format!("nq{k}"), &[&q]);
+    }
+
+    // clk → nclk → dly1 → dly2 → strobe → lock_b_sig → b1..b4。
+    // 整条脉冲链位于 DFF 上方/下方居中位置，b4 到四个 DFF 的 lock_b 都短。
+    b.logic_gate(&not_t, (118, 174), "nclk", &[&clk]);
+    b.logic_gate(&not_t, (134, 174), "dly1", &["nclk"]);
+    b.logic_gate(&not_t, (150, 174), "dly2", &["dly1"]);
+    b.logic_gate(&and_t, (166, 174), "strobe", &[&clk, "dly2"]);
+    b.logic_gate(&not_t, (182, 174), "lock_b_sig", &["strobe"]);
+    b.logic_gate(&not_t, (188, 188), "lock_b_b1", &["lock_b_sig"]);
+    b.logic_gate(&not_t, (172, 188), "lock_b_b2", &["lock_b_b1"]);
+    b.logic_gate(&not_t, (156, 188), "lock_b_b3", &["lock_b_b2"]);
+    b.logic_gate(&not_t, (140, 188), "lock_b_b4", &["lock_b_b3"]);
     for dff in [&dff0, &dff1, &dff2, &dff3] {
         b.define_sink("lock_b_b4", dff.lock_b, &[]);
     }
-    b.logic_gate(&not_t, at(6, 0), "nq0", &["q0"]);
-    b.logic_gate(&not_t, at(7, 0), "nq1", &["q1"]);
-    b.logic_gate(&not_t, at(8, 0), "nq2", &["q2"]);
-    b.logic_gate(&not_t, at(9, 0), "nq3", &["q3"]);
 
-    // 第 1 行：q1/q2 的异或与下一状态。
-    // q1' = q1 xor q0；q2' = q2 xor (q1 & q0)；q10 = q1 & q0 还兼作显示低两位译码。
-    // Row 1: XOR/next-state logic for q1 and q2; q10 also serves as decode lo[3].
-    b.logic_gate(&nand_t, at(0, 1), "t1", &["q1", "q0"]);
-    b.logic_gate(&nand_t, at(1, 1), "u1", &["q1", "t1"]);
-    b.logic_gate(&nand_t, at(2, 1), "v1", &["q0", "t1"]);
-    b.logic_gate(&nand_t, at(3, 1), "xor1", &["u1", "v1"]);
-    b.logic_gate(&and_t, at(4, 1), "d1", &["xor1", "nrst"]);
-    b.logic_gate(&and_t, at(5, 1), "q10", &["q1", "q0"]);
-    b.logic_gate(&nand_t, at(6, 1), "t2", &["q2", "q10"]);
-    b.logic_gate(&nand_t, at(7, 1), "u2", &["q2", "t2"]);
-    b.logic_gate(&nand_t, at(8, 1), "v2", &["q10", "t2"]);
-    b.logic_gate(&nand_t, at(9, 1), "xor2", &["u2", "v2"]);
-    b.logic_gate(&and_t, at(10, 1), "d2", &["xor2", "nrst"]);
+    // 下一状态（不进显示关键路径）：放在核心左右两侧。
+    // Next-state logic (off the display critical path): left/right of the core.
+    b.logic_gate(&nand_t, (28, 170), "t1", &["q1", "q0"]);
+    b.logic_gate(&nand_t, (50, 170), "u1", &["q1", "t1"]);
+    b.logic_gate(&nand_t, (72, 170), "v1", &["q0", "t1"]);
+    b.logic_gate(&nand_t, (28, 186), "xor1", &["u1", "v1"]);
+    b.logic_gate(&and_t, (50, 186), "d1", &["xor1", "nrst"]);
+    b.logic_gate(&and_t, (76, 186), "d0", &["nq0", "nrst"]);
 
-    // 第 2 行：q3 的下一状态、d0，以及显示译码的 2→4 预译码。
-    // q3' = q3 xor (q2 & q1 & q0)。高两位预译码也放在这一行，紧邻下一行
-    // 的选通门控级，避免 16×16 的预译码/分发放到控制器远端引发拥塞。
-    // Row 2: next state for q3/d0 and 2→4 predecode for the display rows.
-    b.logic_gate(&and_t, at(0, 2), "q210", &["q2", "q10"]);
-    b.logic_gate(&nand_t, at(1, 2), "t3", &["q3", "q210"]);
-    b.logic_gate(&nand_t, at(2, 2), "u3", &["q3", "t3"]);
-    b.logic_gate(&nand_t, at(3, 2), "v3", &["q210", "t3"]);
-    b.logic_gate(&nand_t, at(4, 2), "xor3", &["u3", "v3"]);
-    b.logic_gate(&and_t, at(5, 2), "d3", &["xor3", "nrst"]);
-    b.logic_gate(&and_t, at(6, 2), "d0", &["nq0", "nrst"]);
-    b.logic_gate(&and_t, at(7, 2), "lo0", &["nq1", "nq0"]);
-    b.logic_gate(&and_t, at(8, 2), "lo1", &["nq1", "q0"]);
-    b.logic_gate(&and_t, at(9, 2), "lo2", &["q1", "nq0"]);
-    b.logic_gate(&and_t, at(10, 2), "hi0", &["nq3", "nq2"]);
-    b.logic_gate(&and_t, at(11, 2), "hi1", &["nq3", "q2"]);
-    b.logic_gate(&and_t, at(12, 2), "hi2", &["q3", "nq2"]);
-    b.logic_gate(&and_t, at(13, 2), "hi3", &["q3", "q2"]);
+    b.logic_gate(&nand_t, (232, 170), "t2", &["q2", "q10"]);
+    b.logic_gate(&and_t, (254, 170), "q210", &["q2", "q10"]);
+    b.logic_gate(&nand_t, (232, 186), "u2", &["q2", "t2"]);
+    b.logic_gate(&nand_t, (254, 186), "v2", &["q10", "t2"]);
+    b.logic_gate(&nand_t, (232, 202), "xor2", &["u2", "v2"]);
+    b.logic_gate(&and_t, (254, 202), "d2", &["xor2", "nrst"]);
+    b.logic_gate(&nand_t, (232, 218), "t3", &["q3", "q210"]);
+    b.logic_gate(&nand_t, (254, 218), "u3", &["q3", "t3"]);
+    b.logic_gate(&nand_t, (276, 218), "v3", &["q210", "t3"]);
+    b.logic_gate(&nand_t, (232, 234), "xor3", &["u3", "v3"]);
+    b.logic_gate(&and_t, (254, 234), "d3", &["xor3", "nrst"]);
 
     b.define_sink("d0", dff0.d, &[]);
     b.define_sink("d1", dff1.d, &[]);
     b.define_sink("d2", dff2.d, &[]);
     b.define_sink("d3", dff3.d, &[]);
 
-    // 显示消隐：把短选通脉冲展宽成一条长脉冲后取反，得到 `disp_en`。
-    // `disp_en=0` 期间所有行的 `hi{k}_g` 被压成 0，显示锁存全部锁闭；等
-    // 计数器各比特与两级预译码都稳定后再打开选中行，避免二进制计数器
-    // 多位同时翻转时的译码毛刺提前点亮别的行。14 级反相链故意分散在控制器
-    // 右侧空白列，既提供足够的展宽时间，也避开主信号走廊。
-    // Display blanking: stretch the short strobe into a long pulse and invert
-    // it to `disp_en`. While disp_en=0 every hi_g is forced low, locking all
-    // display latches until the counter bits and predecode settle. The 14-stage
-    // inverter chain sits in the free right-hand columns for delay without
-    // crowding the main signal channels.
-    let delay_positions = [
-        (5u32, 8u32),
-        (5, 9),
-        (5, 10),
-        (5, 11),
-        (5, 12),
-        (5, 13),
-        (6, 10),
-        (6, 11),
-        (6, 12),
-        (6, 13),
-        (7, 10),
-        (7, 11),
-        (7, 12),
-        (7, 13),
-    ];
-    for (i, k) in (3..=16u32).enumerate() {
+    // 显示用低两位预译码：输出源在 x≈152..174，位于中央通道附近，
+    // 到任意行的左右显示门竖向距离约 180–190。
+    // Display low-pair predecode: sources at x≈152..174 near the corridor,
+    // ~180–190 vertical distance to left/right display gates of any row.
+    b.logic_gate(&and_t, (142, 206), "lo0", &["nq1", "nq0"]);
+    b.logic_gate(&and_t, (164, 206), "lo1", &["nq1", "q0"]);
+    b.logic_gate(&and_t, (142, 222), "lo2", &["q1", "nq0"]);
+    b.logic_gate(&and_t, (164, 222), "q10", &["q1", "q0"]);
+
+    // 高两位预译码：每个 hi_k 只驱动对应四分之一的 hi_g 门。
+    // High-pair predecode: each hi_k drives only its quadrant's hi_g gate.
+    b.logic_gate(&and_t, (182, 214), "hi0", &["nq3", "nq2"]);
+    b.logic_gate(&and_t, (206, 214), "hi1", &["nq3", "q2"]);
+    b.logic_gate(&and_t, (182, 230), "hi2", &["q3", "nq2"]);
+    b.logic_gate(&and_t, (206, 230), "hi3", &["q3", "q2"]);
+
+    // 显示消隐：14 级反相链单行紧凑排布，级间布线只有 3 格，
+    // 大幅压缩空白间隔的走线延迟；disp_strobe/disp_en 紧接链尾。
+    // Display blanking: 14-stage inverter chain packed on one row with only
+    // 3 cells between stages, and disp_strobe/disp_en right after the tail.
+    for i in 0..14u32 {
+        let k = i + 3;
         let prev = if k == 3 {
             "dly2".to_string()
         } else {
             format!("dly{}", k - 1)
         };
-        let (row, col) = delay_positions[i];
-        b.logic_gate(&not_t, at(col, row), &format!("dly{k}"), &[&prev]);
+        b.logic_gate(&not_t, (110 + i * 10, 194), &format!("dly{k}"), &[&prev]);
     }
-    b.logic_gate(&and_t, at(11, 1), "disp_strobe", &[&clk, "dly16"]);
-    b.logic_gate(&not_t, at(12, 1), "disp_en", &["disp_strobe"]);
+    b.logic_gate(&and_t, (250, 194), "disp_strobe", &[&clk, "dly16"]);
+    b.logic_gate(&not_t, (264, 194), "disp_en", &["disp_strobe"]);
 
-    // 第 3 行：lock_d0..7 + 用 `disp_en` 门控的显示高两位预译码。
-    // 显示消隐先于计数位变化生效，并一直保持到预译码稳定；这比只借用
-    // `lock_b_sig` 的直接分支更稳，因为 DFF 与显示门控不再共享一条竞争路径。
-    // hi_g 放在对应 hi 的正下方，缩短预译码到行锁存译码的走线。
-    // Row 3: lock_d0..7 + display high-pair predecode gated by disp_en.
-    let lo_names = ["lo0", "lo1", "lo2", "q10"];
-    for r in 0..8usize {
-        let hi = format!("hi{}_g", r / 4);
-        let lo = lo_names[r % 4];
-        b.logic_gate(&nand_t, at(r as u32, 3), &format!("lock_d{r}"), &[&hi, lo]);
-    }
-    for k in 0..4u32 {
-        let hi = format!("hi{k}");
-        b.logic_gate(
-            &and_t,
-            at(10 + k, 3),
-            &format!("hi{k}_g"),
-            &[&hi, "disp_en"],
-        );
-    }
-
-    // 第 4 行：写地址反相 + lock_d8..15。
-    // Row 4: write-address inverters + lock_d8..15.
+    // 写地址译码：地址反相/低两位/高两位在左侧，we_hi 居中。
+    // Write-address decode: inverters/low/high predecode on the left, we_hi centered.
     for (k, addr) in addr_nets.iter().enumerate() {
-        b.logic_gate(&not_t, at(k as u32, 4), &format!("na{k}"), &[addr.as_str()]);
-    }
-    for r in 8..16usize {
-        let hi = format!("hi{}_g", r / 4);
-        let lo = lo_names[r % 4];
         b.logic_gate(
-            &nand_t,
-            at((r - 4) as u32, 4),
-            &format!("lock_d{r}"),
-            &[&hi, lo],
+            &not_t,
+            (24 + k as u32 * 16, 222),
+            &format!("na{k}"),
+            &[addr.as_str()],
         );
     }
-
-    // 第 5 行：写地址低/高两位预译码。
-    // Row 5: write-address low/high predecode.
-    b.logic_gate(&and_t, at(0, 5), "alo0", &["na1", "na0"]);
-    b.logic_gate(&and_t, at(1, 5), "alo1", &["na1", &addr_nets[0]]);
-    b.logic_gate(&and_t, at(2, 5), "alo2", &[&addr_nets[1], "na0"]);
-    b.logic_gate(&and_t, at(3, 5), "alo3", &[&addr_nets[1], &addr_nets[0]]);
-    b.logic_gate(&and_t, at(4, 5), "ahi0", &["na3", "na2"]);
-    b.logic_gate(&and_t, at(5, 5), "ahi1", &["na3", &addr_nets[2]]);
-    b.logic_gate(&and_t, at(6, 5), "ahi2", &[&addr_nets[3], "na2"]);
-    b.logic_gate(&and_t, at(7, 5), "ahi3", &[&addr_nets[3], &addr_nets[2]]);
-
-    // 第 6 行：we 门控高两位地址（we_hi0..3）。
-    // Row 6: gate the high-pair write predecode with we (we_hi0..3).
+    let a0 = addr_nets[0].as_str();
+    let a1 = addr_nets[1].as_str();
+    let a2 = addr_nets[2].as_str();
+    let a3 = addr_nets[3].as_str();
+    let alo_x = [24u32, 48, 72, 96];
+    b.logic_gate(&and_t, (alo_x[0], 234), "alo0", &["na1", "na0"]);
+    b.logic_gate(&and_t, (alo_x[1], 234), "alo1", &["na1", a0]);
+    b.logic_gate(&and_t, (alo_x[2], 234), "alo2", &[a1, "na0"]);
+    b.logic_gate(&and_t, (alo_x[3], 234), "alo3", &[a1, a0]);
+    b.logic_gate(&and_t, (alo_x[0], 250), "ahi0", &["na3", "na2"]);
+    b.logic_gate(&and_t, (alo_x[1], 250), "ahi1", &["na3", a2]);
+    b.logic_gate(&and_t, (alo_x[2], 250), "ahi2", &[a3, "na2"]);
+    b.logic_gate(&and_t, (alo_x[3], 250), "ahi3", &[a3, a2]);
     for k in 0..4u32 {
         let hi = format!("ahi{k}");
-        b.logic_gate(&and_t, at(4 + k, 6), &format!("we_hi{k}"), &[&we, &hi]);
-    }
-
-    // 第 7–8 行：lock_v0..15 = NAND(we_hi[r/4], alo[r%4])。
-    // 先算 we & hi，再由 NAND 合成 4 输入写译码（低有效）。
-    // Rows 7–8: lock_v0..15; AND(we, hi) then NAND with lo forms the
-    // active-low 4-input write decode.
-    let alo_names = ["alo0", "alo1", "alo2", "alo3"];
-    for r in 0..16usize {
-        let hi = format!("we_hi{}", r / 4);
-        let lo = alo_names[r % 4];
-        let row = 7 + (r / 8) as u32;
-        let col = (r % 8) as u32;
-        b.logic_gate(&nand_t, at(col, row), &format!("lock_v{r}"), &[&hi, lo]);
+        b.logic_gate(
+            &and_t,
+            (132 + k * 24, 250),
+            &format!("we_hi{k}"),
+            &[&we, &hi],
+        );
     }
 
     finish_matrix(b)
@@ -1409,12 +1444,29 @@ mod tests {
     fn dot_matrix_16x16_builds_and_verifies() {
         let dm = build_16x16().expect("16x16 dot matrix should build");
         assert_eq!(dm.inputs.len(), 23);
-        assert_eq!(dm.nets, 134);
+        assert_eq!(dm.nets, 166);
         assert_eq!(dm.pixels.len(), 256);
         assert_eq!(dm.rows, ROWS_16);
         assert_eq!(dm.cols, COLS_16);
-        assert_eq!(dm.grid.size(), [295, 4, 409]);
-        assert_eq!(dm.grid.blocks().count(), 76_395);
+        assert_eq!(dm.grid.size(), [334, 4, 405]);
+        assert_eq!(dm.grid.blocks().count(), 71_624);
+        let col_x = |col: usize| {
+            if col < COLS_16 / 2 {
+                MATRIX_X_16 + col as u32 * COL_PITCH_16
+            } else {
+                MATRIX_X_16
+                    + (COLS_16 as u32 / 2) * COL_PITCH_16
+                    + CORRIDOR_16
+                    + (col - COLS_16 / 2) as u32 * COL_PITCH_16
+            }
+        };
+        let row_z = |row: usize| {
+            if row < ROWS_16 / 2 {
+                MATRIX_Z_16 + row as u32 * ROW_PITCH_16
+            } else {
+                BOTTOM_ROWS_Z_16 + (row - ROWS_16 / 2) as u32 * ROW_PITCH_16
+            }
+        };
         for row in 0..ROWS_16 {
             for col in 0..COLS_16 {
                 let idx = dm.matrix[row][col];
@@ -1422,27 +1474,23 @@ mod tests {
                 assert_eq!(dm.pixels[idx].col, col);
                 assert_eq!(
                     dm.lamp_pos(row, col),
-                    BlockPos::new(
-                        MATRIX_X_16 + col as u32 * COL_PITCH + 5,
-                        1,
-                        MATRIX_Z_16 + row as u32 * ROW_PITCH
-                    )
+                    BlockPos::new(col_x(col) + 5, 1, row_z(row))
                 );
             }
         }
         for bit in 0..COLS_16 {
-            assert_eq!(dm.input_lever("data", bit), Some((8, 20 + bit as u32 * 6)));
+            assert_eq!(dm.input_lever("data", bit), Some((col_x(bit) - 2, 136)));
         }
-        for (name, bit, z) in [
-            ("clk", 0, 200),
-            ("rst", 0, 206),
-            ("we", 0, 212),
-            ("addr", 0, 218),
-            ("addr", 1, 224),
-            ("addr", 2, 230),
-            ("addr", 3, 236),
+        for (name, bit, x) in [
+            ("clk", 0, 162),
+            ("rst", 0, 150),
+            ("we", 0, 138),
+            ("addr", 0, 174),
+            ("addr", 1, 186),
+            ("addr", 2, 198),
+            ("addr", 3, 210),
         ] {
-            assert_eq!(dm.input_lever(name, bit), Some((8, z)));
+            assert_eq!(dm.input_lever(name, bit), Some((x, 136)));
         }
         // 256 个像素瓦片 × 4 个刻意的锁定坐标 + 4 个 DFF × 4 = 1040。
         let raw = dm.grid.verify();

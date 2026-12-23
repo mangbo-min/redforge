@@ -1,7 +1,7 @@
 # ADR-0010：P3 点阵屏作为独立显示子系统（4×4 / 16×16）
 
 - 状态：已采纳（P3）
-- 日期：2026-12-23（16×16 选通门控毛刺修复、官方验收与 `.litematic` 扩展）
+- 日期：2026-12-23（16×16 选通门控毛刺修复、低延迟布局优化、官方验收与 `.litematic` 扩展）
 - 决策者：RedForge 项目组
 - 依赖：ADR-0005（真实红石物理布线模型）、ADR-0006（时序单元与仿真）
 
@@ -18,8 +18,12 @@
 > `rst` clears only the scan phase, not memory or display latches; the 16×16
 > spec therefore begins each case with an explicit bus clear (write zero to
 > all 16 rows, scan one full ring) so acceptance does not depend on paste state.
-> 16×16 acceptance uses 800 ticks per step; MCHPRS and official 1.20.4 both
-> pass 2/2 (301 steps).
+> For latency, the 16×16 board is split into top/bottom and left/right pixel
+> halves around a central controller band, with local display/write row-select
+> NANDs per row in the central corridor, data levers above their columns, and
+> control/address levers in the central gap (139 gates, 4 DFFs, 166 nets,
+> 334×4×405, 71 624 blocks). 16×16 acceptance now uses 400 ticks per step;
+> MCHPRS and official 1.20.4 both pass 2/2 (301 steps).
 
 ## 背景
 
@@ -120,11 +124,20 @@ M5-b 的协商式布线（`route_tree_planned_readonly` /
   `q2' = q2 xor (q1&q0)`、`q3' = q3 xor (q2&q1&q0)`），XOR 各由 4 个 NAND
   搭成；`rst` 在 `clk` 上升沿同步清零到 `row0`。相比 8 个 DFF 的 Johnson
   方案节省了 4 个 DFF 和大量反馈布线。
-- 16 路行选通 `lock_d[15:0]` 用两级预译码：低两位 `lo0..3`（`q10 = q1&q0`
-  复用为 `lo3`）、高两位 `hi0..3`，再由 `lock_d[r] = NAND(hi_g[r/4], lo[r%4])`
-  产生低有效锁存信号；写地址同样对 `addr[3:0]` 做 2→4 预译码，先
-  `we_hi[k] = AND(we, ahi[k])`，再 `NAND(we_hi[r/4], alo[r%4])` 得到
-  `lock_v[r]`。共 4 个 DFF、107 个标准逻辑门、134 条网络。
+- 16 路行选通 `lock_d` 用两级预译码：低两位 `lo0..3`（`q10 = q1&q0`
+  复用为 `lo3`）、高两位 `hi0..3`；每行在中央通道内放两个低有效显示行选通
+  `lock_dl[r]` / `lock_dr[r] = NAND(hi_g[r/4], lo[r%4])`，分别驱动左右半行
+  各 8 个像素。写地址同样对 `addr[3:0]` 做 2→4 预译码，先
+  `we_hi[k] = AND(we, ahi[k])`，再由每行中央通道内的两个局部写入门
+  `lock_vl[r]` / `lock_vr[r] = NAND(we_hi[r/4], alo[r%4])` 驱动左右半行。
+  共 4 个 DFF、139 个标准逻辑门、166 条网络。
+- **低延迟平面布局。** 像素阵列在行方向拆成上下两半（中间留出控制器带）、
+  列方向拆成左右两半（中间留 64 格中央通道），使 DFF/预译码/消隐链到任意
+  像素行的距离约减半；每列数据拉杆放在该列正上方 `z=136`，控制/地址拉杆
+  放在中央空隙 `x=138..210, z=136`，紧邻计数器核心；显示/写入行选通门都放
+  在每行中央通道，`hi{k}_g` 门按四个四分之一阵列的 z 中心分布。与旧布局
+  相比，`lock_v` 从约 500 格降到约 150–190 格、`lock_d` 约 150–170 格、
+  数据总线约 280–330 格、`disp_en` 约 270 格，最坏路径显著缩短。
 - **选通门控毛刺修复。** 4 位二进制计数器在 `0111→1000` 等跳变中可能同时翻
   多位，组合译码会在过渡瞬间短暂选中别的行，使那一行的显示锁存提前透明并
   锁存旧显存内容（MCHPRS 首轮在 `step #0.54` 观察到 `row3` 提前点亮）。直接把
@@ -136,22 +149,23 @@ M5-b 的协商式布线（`route_tree_planned_readonly` /
     取反得 `disp_en = !disp_strobe`；`disp_en=0` 期间四路
     `hi{k}_g = AND(hi{k}, disp_en)` 全为 0，`lock_d[15:0]` 全为 1（所有显示
     锁存强制锁闭）；等计数器各比特和两级预译码稳定后 `disp_en` 才释放，
-    打开被选中的那一行。`hi{k}_g` 放在 `hi` 预译码与 `lock_d` 附近，避免
-    新增长线加剧协商布线拥塞。
+    打开被选中的那一行。四路 `hi{k}_g` 门按四个四分之一像素区的 z 中心放在
+    中央通道右沿，既靠近 `lock_dl/dr` 又避免新增长线加剧协商布线拥塞。
 - 16×16 协商布线在实现上做了四项适配：多目标树按“离源点由近到远”接汇点，
   避免先奔远点的支路贴住近处引脚、把尚未连接的引脚封死；A* 用父链光晕戳记
   代替逐格回溯，单次扩展 O(1) 判定贴邻；协商重布走只读规划接口
   `route_tree_planned_readonly`，不逐网络克隆整块基础网格；`DenseLookup`/
   `GridView` 与复用父数组减少每轮分配。
-- 16×16 物理板实测 `295 × 4 × 409`、76 395 方块、134 条网络；release 单次
-  构建约 18 秒（约 8 轮协商收敛）。16×16 全量构建单测默认标为 `#[ignore]`，
+- 16×16 物理板实测 `334 × 4 × 405`、71 624 方块、166 条网络；release 单次
+  构建约 17 秒（9 轮协商收敛）。16×16 全量构建单测默认标为 `#[ignore]`，
   需要时用 release 显式运行。
-- 延迟预算与验收步长：16×16 加入 14 级消隐链且板面走线很长，最远像素在
-  200 tick 内来不及刷新；官方 1.20.4 在 400 tick/步时 `step #0.52` 的 row1
-  最右端 5 个像素（c2/c5/c8/c11/c14）仍未更新，800 tick/步才稳定。因此
-  16×16 时序 spec 每步推进 800 tick；官方验收用 `/tick rate` 临时加速
-  （可选环境变量 `RF_TICK_RATE`）并用 `/time query gametime` 精确等待同样的
-  游戏 tick 数，不改变时序语义。
+- 延迟预算与验收步长：旧布局在 200 tick 内来不及刷新，官方 1.20.4 在
+  400 tick/步时 `step #0.52` 的 row1 最右端 5 个像素仍未更新，因此曾用
+  800 tick/步验收。改用上下/左右分半布局、中央带控制器和每行局部行译码后，
+  最坏路径降到 400 tick 以内：MCHPRS 与官方 1.20.4 在 400 tick/步下均
+  PASS 2/2（301 步）。官方验收继续用 `/tick rate` 临时加速（可选环境变量
+  `RF_TICK_RATE`）并用 `/time query gametime` 精确等待同样的游戏 tick 数，
+  不改变时序语义。
 - 复位与上电状态：`rst` 只清扫描计数器，不清显存/显示锁存。热粘贴（服务器
   冻结 tick 时 `setblock` 重放）可能让锁存保留任意帧，16×16 spec 每个用例
   先通过写总线把 16 行清零并扫描一整圈刷新显示锁存，再开始正式断言；4×4
@@ -173,7 +187,7 @@ CLI 的 `redforge physical -o OUT.litematic` 按扩展名选择格式，点阵�
 - 4×4 是已验收 MVP，16×16 复用同一像素瓦片放大；仍不是通用显存编译器，
   颜色/灰度和通用数组语法留给后续里程碑；
 - 扫描延迟是真实布线延迟：4×4 官方 1.20.4 实测最坏约 120 tick，验收 spec
-  用 200 tick/步；16×16 加入消隐链且板面更大，spec 用 800 tick/步，MCHPRS
-  与官方 1.20.4 均 PASS 2/2（见 P3 技术报告）；
-- 布线仍是通用 A* 协商式：16×16 单次构建约 18 秒，全量构建单测默认
+  用 200 tick/步；16×16 经低延迟布局后 spec 用 400 tick/步，MCHPRS 与官方
+  1.20.4 均 PASS 2/2（见 P3 技术报告）；
+- 布线仍是通用 A* 协商式：16×16 单次构建约 17 秒，全量构建单测默认
   `#[ignore]`，发布/测试时用 release 构建产物。

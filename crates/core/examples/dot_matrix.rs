@@ -412,24 +412,24 @@ impl Case {
 /// 每步推进的 tick 数。
 ///
 /// 4×4 的官方 1.20.4 实测从 `clk` 上升沿到灯稳定最坏约 120 tick，200 tick
-/// 留出余量。16×16 最长路径包含显示消隐的 14 级反相链（经长距离布线）与
-/// 约 300 格板面的布线中继器延迟：MCHPRS 在 200 tick/步时最右端像素来不
-/// 及刷新，官方 1.20.4 在 400 tick/步时 `step #0.52` 的 row1 最右端像素仍
-/// 未更新，800 tick/步可稳定通过。官方验收用 `/tick rate` 加速执行同样的
-/// 游戏 tick（可选环境变量 `RF_TICK_RATE`），不改变时序语义。
+/// 留出余量。16×16 采用上下/左右分半的低延迟布局、中央通道局部行译码门和
+/// 分布在中央带的数据/控制拉杆后，最坏路径（含 14 级消隐链）可在 400 tick
+/// 内稳定刷新；MCHPRS 与官方 1.20.4 均按 400 tick/步验收通过。官方验收用
+/// `/tick rate` 加速执行同样的游戏 tick（可选环境变量 `RF_TICK_RATE`），
+/// 不改变时序语义。
 ///
 /// Ticks advanced per step. The 4×4 board measured ~120 ticks worst case on
-/// official 1.20.4, so it uses 200 ticks of margin. The 16×16 board's longest
-/// path includes the 14-stage display-blank inverter chain (with long routes)
-/// plus routing repeaters across the ~300-block board: MCHPRS missed the
-/// rightmost pixels at 200 ticks, and official 1.20.4 at 400 ticks still had
-/// row 1's rightmost lamps unset at `step #0.52`. 800 ticks per step settles
-/// reliably. The official run may use `/tick rate` (optional `RF_TICK_RATE`)
-/// to advance the identical game-tick sequence faster in wall time.
+/// official 1.20.4, so it uses 200 ticks of margin. The 16×16 board's split
+/// top/bottom × left/right floorplan, central-corridor local row decoders,
+/// and centrally distributed data/control levers bring the worst path
+/// (including the 14-stage blanking chain) within 400 ticks; both MCHPRS and
+/// official 1.20.4 pass at 400 ticks per step. The official run may use
+/// `/tick rate` (optional `RF_TICK_RATE`) to advance the identical game-tick
+/// sequence faster in wall time.
 fn ticks_for(size: usize) -> u32 {
     match size {
         4 => 200,
-        _ => 800,
+        _ => 400,
     }
 }
 
