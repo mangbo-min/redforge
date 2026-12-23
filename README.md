@@ -203,7 +203,8 @@ M4 把物理后端扩展到**时序电路**：
 - **异步复位**直接压到两级低有效 `s/r` 轨，复位释放后不会漏出旧值。
 - **时序网表布线**：线性布局 + `per_row` 折行，缩短反馈线并适配 MCHPRS plot。
 - **逐 tick 仿真**（`physical::sim`）：就地更新 NAND，非法振荡明确报错。
-- **CLI 物理导出**：`redforge physical` 直接产出可运行的真实红石 `.schem`。
+- **CLI 物理导出**：`redforge physical` 直接产出可运行的真实红石 `.schem`，
+  把 `-o` 扩展名写成 `.litematic` 时导出 Litematica 投影。
 
 验收电路与结果：
 
@@ -216,7 +217,7 @@ M4 把物理后端扩展到**时序电路**：
 
 ```powershell
 redforge physical examples/register1.rf -o register1.schem
-redforge physical examples/counter1.rf  -o counter1.schem
+redforge physical examples/counter1.rf  -o counter1.litematic
 # 指定布局策略（默认 auto 会依次尝试分层/线性）
 redforge physical examples/seven_seg_kit.rf -o kit.schem --layout layered
 ```
@@ -351,34 +352,69 @@ node vanilla\run_vanilla_spec.js specs/auto_seven_seg.json --base 5000,80,3000
 原版语义处理中继器锁定与强充能，所以能在跑真机之前就复现「布通但值错」。
 `SIM_LOCK=0` / `SIM_STRONG=0` 可以关掉对应语义做对照。
 
-### P3 点阵屏：4×4 帧缓冲 + 扫描控制器
+### P3 点阵屏：4×4 / 16×16 帧缓冲 + 扫描控制器
 
-P3 是独立显示子系统，主电路只通过写总线改显存，扫描刷新由模块内部完成：
-`clk`、`rst`、`we`、`addr[1:0]`、`data[3:0]` 共 9 个输入，16 盏红石灯输出；
-16 个像素瓦片用中继器锁存器搭成 4×4 显存 + 4×4 显示锁存，2 位 Johnson 计数器
-逐行扫描（`00→01→11→10` 对应 row0..3）。`rst=1` 的 `clk` 上升沿同步清零计数器
-到 `row0`。写总线时序为：`we=0` 时放好 `addr/data`，拉高 `we=1` 写入，再拉低
-`we=0` 锁存；`we=1` 期间不能改地址/数据。
+P3 是独立显示子系统，主电路只通过写总线改显存，扫描刷新由模块内部完成。
+两种尺寸共用同一套中继器锁存像素瓦片和协商式布线，外部接口都是
+`clk`、`rst`、`we`、`addr[...]`、`data[...]` 加整屏红石灯：
+
+| 尺寸 | 输入 | 灯 | 显存/显示锁存 | 扫描计数器 | 网络 |
+| --- | --- | --- | --- | --- | --- |
+| 4×4 | 9 | 16 | 4 行 × 4 位 | 2 位 Johnson（`00→01→11→10`） | 35 |
+| 16×16 | 23 | 256 | 16 行 × 16 位 | 4 位同步二进制 + 两级 2→4 行/写译码 | 134 |
+
+`rst=1` 的 `clk` 上升沿同步清零扫描计数器到 `row0`。写总线时序为：`we=0` 时
+放好 `addr/data`，拉高 `we=1` 写入，再拉低 `we=0` 锁存；`we=1` 期间不能改
+地址/数据。16×16 的控制器使用 4 个 DFF + 107 个标准门；`q10 = q1&q0` 复用为
+行译码 `lo3`，写地址同样先做 2→4 预译码再和 `we` 相与。
+
+16×16 的 4 位二进制计数器可能同时翻多位，组合译码会在跳变瞬间短暂选中别的行，
+让显示锁存提前透明并锁存错误内容。因此显示锁存增加了选通门控：DFF 的
+`lock_b` 经四级反相缓冲延迟计数位变化；`dly3..dly16` 14 级反相链把选通脉冲
+展宽后取反得到 `disp_en`，选通期间 `hi{k}_g = AND(hi{k}, disp_en)` 保持为 0，
+全部显示锁存锁闭，等计数器和预译码稳定后才打开选中行。该修复由 MCHPRS 与
+官方 1.20.4 双用例时序 spec 验证。
 
 实现上复用协商式布线，并新增 `PhysicalGrid::verify_with_allowed_locks`：只放行
-阵列里 72 个刻意的中继器锁定坐标，其他位置锁定仍是构建错误。从级 DFF 用
-`strobe = clk & dly2` 选通脉冲避开下降沿穿透。官方 1.20.4 实测从 `clk` 上升沿
-到最远像素灯稳定约 120 tick，所以验收 spec 每步用 200 tick（10 秒）；这是当前
-布局/布线的真实延迟边界。
+阵列里刻意的中继器锁定坐标，其他位置锁定仍是构建错误。从级 DFF 用
+`strobe = clk & dly2` 选通脉冲避开下降沿穿透。4×4 官方 1.20.4 实测从 `clk`
+上升沿到最远像素灯稳定约 120 tick，验收 spec 每步用 200 tick。16×16 物理板
+`295 × 4 × 409`、76 395 方块、134 条网络，release 构建约 18 秒；由于消隐链与
+板面走线延迟，MCHPRS 在 200 tick/步时最右端像素来不及刷新，官方 1.20.4 在
+400 tick/步时 `step #0.52` 仍有 5 个最右端像素未更新，因此时序 spec 每步用
+800 tick。`rst` 仅清扫描计数器；16×16 spec 每个用例先用写总线清空 16 行并扫描
+一整圈刷新显示锁存，避免热粘贴后的任意锁存初值影响验收。
+
+官方 1.20.4 可用可选环境变量 `RF_TICK_RATE` 临时加速 `/tick rate` 并精确等待
+相同的游戏 tick 数（不设置时保持 20 TPS 原行为）。最终验收：4×4 与 16×16
+在 MCHPRS 和官方 1.20.4 均 PASS 2/2（16×16 为 301 步；官方 500 TPS 下约
+541 秒）。
+
+`DotMatrix` 与示例生成器同时导出 Sponge `.schem`、Litematica `.litematic`
+和 harness 时序 spec；`PhysicalGrid::to_litematic` 与 `redforge physical -o
+OUT.litematic` 复用同一套 NBT 导出代码。
 
 ```powershell
-# 生成板子与时序 spec
-cargo run --release -p redforge-core --example dot_matrix -- `
+# 生成 4×4 或 16×16 的板子、litematic 与时序 spec
+cargo run --release -p redforge-core --example dot_matrix -- --size 4 -- `
   ..\redstone-harness\schems\dot_matrix_4x4.schem `
-  ..\redstone-harness\specs\dot_matrix_4x4.json
+  ..\redstone-harness\specs\dot_matrix_4x4.json `
+  ..\redstone-harness\schems\dot_matrix_4x4.litematic
+cargo run --release -p redforge-core --example dot_matrix -- --size 16 -- `
+  ..\redstone-harness\schems\dot_matrix_16x16.schem `
+  ..\redstone-harness\specs\dot_matrix_16x16.json `
+  ..\redstone-harness\schems\dot_matrix_16x16.litematic
 
 # MCHPRS 快速回归（需要一个干净的 plot）
 cd ..\redstone-harness
 $env:RF_ORIGIN = "612,80,612"
 node run_spec.js specs\dot_matrix_4x4.json
+node run_spec.js specs\dot_matrix_16x16.json
 
 # 官方 1.20.4 最终裁决
 node vanilla\run_vanilla_spec.js specs\dot_matrix_4x4.json --base 8000,80,3000
+$env:RF_TICK_RATE = "500"  # 可选加速：仍推进相同的 800 game tick/步
+node vanilla\run_vanilla_spec.js specs\dot_matrix_16x16.json --base 9000,-60,4000
 ```
 
 细节见 [P3 技术报告](docs/technical-report-p3.md) 与

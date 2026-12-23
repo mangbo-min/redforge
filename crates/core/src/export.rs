@@ -341,8 +341,21 @@ fn line_points(from: Point, to: Point) -> Vec<Point> {
 }
 
 /// 生成 `.litematic` 文件的 gzip 字节流。
+/// Generate gzip-compressed `.litematic` bytes from a logical layout.
 pub fn export_litematic(layout: &Layout, opts: &ExportOptions) -> Result<Vec<u8>, ExportError> {
     let grid = prepare(layout)?;
+    litematic_bytes(&grid, opts)
+}
+
+/// 把一个已经构造好的体素网格写成 Litematica `.litematic` 字节流。
+///
+/// 与 [`sponge_bytes`] 一样，物理布线模块可以直接传入真实方块网格。
+/// Encode an already-built voxel grid as Litematica bytes; physical boards can
+/// use this directly without going through the abstract logical layout.
+pub(crate) fn litematic_bytes(
+    grid: &VoxelGrid,
+    opts: &ExportOptions,
+) -> Result<Vec<u8>, ExportError> {
     if grid.sx > i32::MAX as u32 || grid.sy > i32::MAX as u32 || grid.sz > i32::MAX as u32 {
         return Err(ExportError::TooLarge);
     }

@@ -1,16 +1,33 @@
-# ADR-0010：P3 点阵屏作为独立显示子系统
+# ADR-0010：P3 点阵屏作为独立显示子系统（4×4 / 16×16）
 
-- 状态：已采纳（P3 起点）
-- 日期：2026-12-20
+- 状态：已采纳（P3）
+- 日期：2026-12-23（16×16 选通门控毛刺修复、官方验收与 `.litematic` 扩展）
 - 决策者：RedForge 项目组
 - 依赖：ADR-0005（真实红石物理布线模型）、ADR-0006（时序单元与仿真）
+
+> English summary: P3 displays are independent monochrome frame-buffer
+> modules. The 4×4 MVP uses pixel-latch tiles and a 2-bit Johnson scan
+> counter; the 16×16 extension reuses the same tiles with a 4-bit synchronous
+> binary counter and two-stage 2→4 row/write predecoders. A binary counter can
+> flip multiple bits at once, so 16×16 display latches are blanked by
+> `disp_en` (a stretched strobe from a 14-stage inverter chain gating
+> `hi{k}_g`) and the DFF `lock_b` path has a 4-inverter delay buffer, keeping
+> all row latches closed until the counter and predecoders settle. External
+> interface is always `clk/rst/we + addr/data`. Both boards export Sponge
+> `.schem` and Litematica `.litematic` (via `PhysicalGrid::to_litematic`).
+> `rst` clears only the scan phase, not memory or display latches; the 16×16
+> spec therefore begins each case with an explicit bus clear (write zero to
+> all 16 rows, scan one full ring) so acceptance does not depend on paste state.
+> 16×16 acceptance uses 800 ticks per step; MCHPRS and official 1.20.4 both
+> pass 2/2 (301 steps).
 
 ## 背景
 
 M5-a 把「点阵大屏」明确为独立项目：主电路只通过 `addr/data/we` 写显存，
 扫描刷新由显示控制器负责（见 `docs/technical-report-m5a.md` §4.4、§7）。
 DSL 目前没有数组、动态位索引和 `for`，因此点阵屏不能等待通用显存编译器，
-而要先把最小可验收的 4×4 单色模块做出来。
+而要先把最小可验收的 4×4 单色模块做出来，再在同一套像素瓦片和布线器上
+扩展到 16×16。
 
 ## 关键约束
 
@@ -81,7 +98,8 @@ lock_b = !strobe
 
 - 新增 `PhysicalGrid::verify_with_allowed_locks(&BTreeSet<BlockPos>)`：
   只忽略白名单坐标上的 `LockedRepeater`，其他位置照常报错；
-- 点阵屏的 16 个像素瓦片 + 2 个 DFF 共登记 72 个刻意的锁定中继器坐标；
+- 点阵屏把刻意的锁定中继器坐标登记进白名单：4×4 为 16 个像素瓦片 + 2 个
+  DFF 共 72 个，16×16 为 256 个像素瓦片 + 4 个 DFF 共 1040 个；
 - 组合板的 `audit_nets` 会把“中继器输入和输出两侧”并进同一连通分量，
   不适用于带存储锁存的点阵屏。这里改为逐网络按真实红石规则检查源点到全部
   汇点的连通性，再叠加物理结构自检。
@@ -89,17 +107,73 @@ lock_b = !strobe
 ### 6. 布线直接复用协商式 PathFinder
 
 像素引脚密集，独占式贪心 A* 容易把后面网络的入口围死。点阵屏直接复用
-M5-b 的协商式布线（`route_tree_checked` / `insert_tree_repeaters_acyclic` /
-`state_conflicts_with_other`），并保留轮数上限与失败错误
-`DotMatrixError::NotConverged`。
+M5-b 的协商式布线（`route_tree_planned_readonly` /
+`insert_tree_repeaters_acyclic` / `state_conflicts_with_other`），并保留轮数
+上限与失败错误 `DotMatrixError::NotConverged`。
+
+### 7. 16×16 扩展：4 位二进制计数器 + 两级 2→4 预译码
+
+- 像素阵列仍是 4×4 的两级中继器锁存瓦片，按 16×16 平铺（256 盏灯）；
+  共用动态 `DotMatrix { rows, cols, matrix }`，4×4 常量与几何保持不变。
+- 端口扩展为 23 个输入：`clk`、`rst`、`we`、`addr[3:0]`、`data[15:0]`。
+- 扫描计数器用 4 个 DFF（二进制加 1：`q1' = q1 xor q0`、
+  `q2' = q2 xor (q1&q0)`、`q3' = q3 xor (q2&q1&q0)`），XOR 各由 4 个 NAND
+  搭成；`rst` 在 `clk` 上升沿同步清零到 `row0`。相比 8 个 DFF 的 Johnson
+  方案节省了 4 个 DFF 和大量反馈布线。
+- 16 路行选通 `lock_d[15:0]` 用两级预译码：低两位 `lo0..3`（`q10 = q1&q0`
+  复用为 `lo3`）、高两位 `hi0..3`，再由 `lock_d[r] = NAND(hi_g[r/4], lo[r%4])`
+  产生低有效锁存信号；写地址同样对 `addr[3:0]` 做 2→4 预译码，先
+  `we_hi[k] = AND(we, ahi[k])`，再 `NAND(we_hi[r/4], alo[r%4])` 得到
+  `lock_v[r]`。共 4 个 DFF、107 个标准逻辑门、134 条网络。
+- **选通门控毛刺修复。** 4 位二进制计数器在 `0111→1000` 等跳变中可能同时翻
+  多位，组合译码会在过渡瞬间短暂选中别的行，使那一行的显示锁存提前透明并
+  锁存旧显存内容（MCHPRS 首轮在 `step #0.54` 观察到 `row3` 提前点亮）。直接把
+  `hi` 与 `lock_b_sig` 相与仍不够：`lock_b_sig` 释放早于两级预译码稳定，
+  `step #0.66` 仍会失败。最终方案分两层：
+  - DFF 的 `lock_b` 经 `lock_b_b1..b4` 四级反相缓冲（保持极性、增加延迟），
+    保证显示消隐先于任何计数位翻转；
+  - 用 `dly3..dly16` 14 级反相链把选通脉冲展宽为 `disp_strobe = clk & dly16`，
+    取反得 `disp_en = !disp_strobe`；`disp_en=0` 期间四路
+    `hi{k}_g = AND(hi{k}, disp_en)` 全为 0，`lock_d[15:0]` 全为 1（所有显示
+    锁存强制锁闭）；等计数器各比特和两级预译码稳定后 `disp_en` 才释放，
+    打开被选中的那一行。`hi{k}_g` 放在 `hi` 预译码与 `lock_d` 附近，避免
+    新增长线加剧协商布线拥塞。
+- 16×16 协商布线在实现上做了四项适配：多目标树按“离源点由近到远”接汇点，
+  避免先奔远点的支路贴住近处引脚、把尚未连接的引脚封死；A* 用父链光晕戳记
+  代替逐格回溯，单次扩展 O(1) 判定贴邻；协商重布走只读规划接口
+  `route_tree_planned_readonly`，不逐网络克隆整块基础网格；`DenseLookup`/
+  `GridView` 与复用父数组减少每轮分配。
+- 16×16 物理板实测 `295 × 4 × 409`、76 395 方块、134 条网络；release 单次
+  构建约 18 秒（约 8 轮协商收敛）。16×16 全量构建单测默认标为 `#[ignore]`，
+  需要时用 release 显式运行。
+- 延迟预算与验收步长：16×16 加入 14 级消隐链且板面走线很长，最远像素在
+  200 tick 内来不及刷新；官方 1.20.4 在 400 tick/步时 `step #0.52` 的 row1
+  最右端 5 个像素（c2/c5/c8/c11/c14）仍未更新，800 tick/步才稳定。因此
+  16×16 时序 spec 每步推进 800 tick；官方验收用 `/tick rate` 临时加速
+  （可选环境变量 `RF_TICK_RATE`）并用 `/time query gametime` 精确等待同样的
+  游戏 tick 数，不改变时序语义。
+- 复位与上电状态：`rst` 只清扫描计数器，不清显存/显示锁存。热粘贴（服务器
+  冻结 tick 时 `setblock` 重放）可能让锁存保留任意帧，16×16 spec 每个用例
+  先通过写总线把 16 行清零并扫描一整圈刷新显示锁存，再开始正式断言；4×4
+  spec 不调用这段初始化，保持已验收产物逐字节不变。
+
+### 8. 物理板导出 `.litematic`
+
+`PhysicalGrid::to_litematic(&ExportOptions)` 复用 `VoxelGrid` 和抽出的
+`litematic_bytes(&VoxelGrid, opts)`，与 `.schem` 共用同一份真实方块网格；
+CLI 的 `redforge physical -o OUT.litematic` 按扩展名选择格式，点阵屏示例
+同时写出 `.schem`、`.litematic` 与 harness 时序 spec。
 
 ## 后果
 
 - 新增 `crates/core/src/physical/dot_matrix.rs`、示例生成器
   `crates/core/examples/dot_matrix.rs`、harness 时序 spec；
-- `physical.rs` 与 `build.rs` 只增加白名单校验入口和 `state_conflicts_with_other`
-  的 `pub(crate)` 可见性，已有 DSL 构建路径不变；
-- 4×4 单色是 MVP，不是通用显存编译器；更大尺寸、颜色/灰度和通用数组语法
-  留给后续里程碑；
-- 扫描延迟是真实布线延迟：官方 1.20.4 实测最坏约 120 tick，验收 spec 用
-  200 tick/步；后续需要缩短延迟链和扫描译码到阵列的走线才能提高时钟频率。
+- `physical.rs` 与 `build.rs` 只增加白名单校验入口、`to_litematic` 与
+  `state_conflicts_with_other` 的 `pub(crate)` 可见性，已有 DSL 构建路径不变；
+- 4×4 是已验收 MVP，16×16 复用同一像素瓦片放大；仍不是通用显存编译器，
+  颜色/灰度和通用数组语法留给后续里程碑；
+- 扫描延迟是真实布线延迟：4×4 官方 1.20.4 实测最坏约 120 tick，验收 spec
+  用 200 tick/步；16×16 加入消隐链且板面更大，spec 用 800 tick/步，MCHPRS
+  与官方 1.20.4 均 PASS 2/2（见 P3 技术报告）；
+- 布线仍是通用 A* 协商式：16×16 单次构建约 18 秒，全量构建单测默认
+  `#[ignore]`，发布/测试时用 release 构建产物。

@@ -6,7 +6,8 @@
 //!   redforge map    <file.rf> [--top NAME]   技术映射到标准单元
 //!   redforge layout <file.rf> [--top NAME]   映射并布局布线
 //!   redforge export <file.rf> [-o OUT]       导出 .litematic / .schem 结构文件
-//!   redforge physical <file.rf> [-o OUT]       导出真实红石 .schem
+//!   redforge physical <file.rf> [-o OUT]       导出真实红石 .schem / .litematic
+//!   redforge physical <file.rf> [-o OUT]       real-redstone .schem / .litematic export
 //!   redforge gui      [--port N] [--no-open]   打开图形工作台（本地 Web 面板）
 //!   redforge mcp      [--dir DIR]              MCP Server（stdio）
 //!   redforge lsp      [--dir DIR]              LSP Server（stdio）
@@ -425,9 +426,12 @@ fn run_physical(
         return false;
     }
 
+    let litematic = out
+        .map(|path| path.to_ascii_lowercase().ends_with(".litematic"))
+        .unwrap_or(false);
     let out = out
         .map(PathBuf::from)
-        .unwrap_or_else(|| default_out(files, &net, "schem"));
+        .unwrap_or_else(|| default_out(files, &net, if litematic { "litematic" } else { "schem" }));
     let mut opts = ExportOptions::new(format!("redforge_{}", net.name));
     opts.author = "RedForge".to_string();
     opts.description = format!(
@@ -439,10 +443,19 @@ fn run_physical(
     // 固定时间戳，保证同一份 DSL 每次导出的字节完全一致。
     opts.time_millis = Some(0);
 
-    let bytes = match built.grid.to_sponge(&opts) {
+    let (exported, format_label, extension) = if litematic {
+        (
+            built.grid.to_litematic(&opts),
+            "Litematica (.litematic)",
+            ".litematic",
+        )
+    } else {
+        (built.grid.to_sponge(&opts), "Sponge v3 (.schem)", ".schem")
+    };
+    let bytes = match exported {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("导出 .schem 失败: {e}");
+            eprintln!("导出 {extension} 失败: {e}");
             return false;
         }
     };
@@ -456,7 +469,7 @@ fn run_physical(
     }
     match fs::write(&out, &bytes) {
         Ok(()) => {
-            println!("导出格式  : Sponge v3 (.schem)");
+            println!("导出格式  : {format_label}");
             println!("导出文件  : {}", out.display());
             println!("文件大小  : {} 字节", bytes.len());
             true
@@ -693,7 +706,7 @@ fn usage() {
          \x20 redforge map    <file.rf... | dir> [--top NAME]\n\
          \x20 redforge layout <file.rf... | dir> [--top NAME]\n\
          \x20 redforge export <file.rf... | dir> [--top NAME] [-o OUT.(litematic|schem)]\n\
-         \x20 redforge physical <file.rf... | dir> [--top NAME] [-o OUT.schem] [--layout auto|layered|linear]\n\
+         \x20 redforge physical <file.rf... | dir> [--top NAME] [-o OUT.(schem|litematic)] [--layout auto|layered|linear]\n\
          \x20 redforge gui      [--port N] [--no-open] [--dir DIR]   图形工作台\n\
          \x20 redforge mcp      [--dir DIR]                         MCP Server（stdio）\n\
          \x20 redforge lsp      [--dir DIR]                         LSP Server（stdio）\n\

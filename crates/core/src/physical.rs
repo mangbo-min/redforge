@@ -19,7 +19,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::export::{sponge_bytes, BlockState, ExportError, ExportOptions, VoxelGrid};
+use crate::export::{
+    litematic_bytes, sponge_bytes, BlockState, ExportError, ExportOptions, VoxelGrid,
+};
 
 pub mod adder;
 pub mod build;
@@ -103,7 +105,7 @@ impl Shape {
 }
 
 /// 一个具体的方块状态。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PhysicalBlock {
     Stone,
     Dust {
@@ -147,8 +149,8 @@ impl PhysicalBlock {
         )
     }
 
-    fn to_state(&self) -> BlockState {
-        match *self {
+    fn to_state(self) -> BlockState {
+        match self {
             PhysicalBlock::Stone => BlockState::new("minecraft:stone"),
             PhysicalBlock::Dust {
                 east,
@@ -239,11 +241,26 @@ pub enum PhysicalError {
     LockedRepeater { pos: BlockPos, other: BlockPos },
 }
 
-/// 稀疏方块表。构建期用 `BTreeMap`，导出时转成稠密体素网格。
+/// 稠密查找缓存：布线时 A* 会做海量 `get`，退化的 BTreeMap 查询是主要热点。
+/// 容量按需翻倍；板面过大时退回 `Disabled`，继续用稀疏表，语义不变。
+#[derive(Debug, Clone, Default)]
+enum DenseLookup {
+    #[default]
+    Empty,
+    Cells {
+        cap: [u32; 3],
+        cells: Vec<Option<PhysicalBlock>>,
+    },
+    Disabled,
+}
+
+/// 稀疏方块表。构建期用 `BTreeMap`，并带一份稠密查找缓存加速布线；导出时
+/// 转成稠密体素网格。
 #[derive(Debug, Clone, Default)]
 pub struct PhysicalGrid {
     blocks: BTreeMap<BlockPos, PhysicalBlock>,
     size: [u32; 3],
+    dense: DenseLookup,
 }
 
 impl PhysicalGrid {
@@ -256,11 +273,83 @@ impl PhysicalGrid {
     }
 
     pub fn get(&self, pos: BlockPos) -> Option<&PhysicalBlock> {
-        self.blocks.get(&pos)
+        match &self.dense {
+            DenseLookup::Cells { cap, cells } => {
+                if pos.x >= cap[0] || pos.y >= cap[1] || pos.z >= cap[2] {
+                    return None;
+                }
+                let idx = pos.x as usize
+                    + cap[0] as usize * (pos.z as usize + cap[2] as usize * pos.y as usize);
+                cells[idx].as_ref()
+            }
+            DenseLookup::Empty => None,
+            DenseLookup::Disabled => self.blocks.get(&pos),
+        }
     }
 
     pub fn blocks(&self) -> impl Iterator<Item = (&BlockPos, &PhysicalBlock)> {
         self.blocks.iter()
+    }
+
+    fn ensure_dense(&mut self, pos: BlockPos) {
+        let needs = match &self.dense {
+            DenseLookup::Disabled => false,
+            DenseLookup::Empty => true,
+            DenseLookup::Cells { cap, .. } => pos.x >= cap[0] || pos.y >= cap[1] || pos.z >= cap[2],
+        };
+        if !needs {
+            return;
+        }
+        let (old_cap, old_cells) = match std::mem::replace(&mut self.dense, DenseLookup::Empty) {
+            DenseLookup::Cells { cap, cells } => (cap, cells),
+            _ => ([0, 0, 0], Vec::new()),
+        };
+        let grow = |need: u32, old: u32| -> u32 {
+            let mut c = old.max(1);
+            while c <= need {
+                c = c.saturating_mul(2);
+            }
+            c
+        };
+        let cap = [
+            grow(pos.x, old_cap[0]),
+            grow(pos.y, old_cap[1]),
+            grow(pos.z, old_cap[2]),
+        ];
+        let volume = (cap[0] as usize)
+            .checked_mul(cap[1] as usize)
+            .and_then(|v| v.checked_mul(cap[2] as usize));
+        let Some(volume) = volume else {
+            self.dense = DenseLookup::Disabled;
+            return;
+        };
+        // 上限约 16M 格（~128 MB）；超过就用稀疏表，避免大板把内存吃光。
+        if volume > 16_000_000 {
+            self.dense = DenseLookup::Disabled;
+            return;
+        }
+        let mut cells = vec![None; volume];
+        let new_idx = |x: u32, y: u32, z: u32| -> usize {
+            x as usize + cap[0] as usize * (z as usize + cap[2] as usize * y as usize)
+        };
+        if old_cells.is_empty() {
+            for (p, b) in &self.blocks {
+                cells[new_idx(p.x, p.y, p.z)] = Some(*b);
+            }
+        } else {
+            for y in 0..old_cap[1] {
+                for z in 0..old_cap[2] {
+                    for x in 0..old_cap[0] {
+                        let oi = x as usize
+                            + old_cap[0] as usize * (z as usize + old_cap[2] as usize * y as usize);
+                        if let Some(b) = old_cells[oi] {
+                            cells[new_idx(x, y, z)] = Some(b);
+                        }
+                    }
+                }
+            }
+        }
+        self.dense = DenseLookup::Cells { cap, cells };
     }
 
     /// 写入方块；同格覆盖。几何正确性由 [`Self::verify`] 负责。
@@ -268,11 +357,24 @@ impl PhysicalGrid {
         self.size[0] = self.size[0].max(pos.x + 1);
         self.size[1] = self.size[1].max(pos.y + 1);
         self.size[2] = self.size[2].max(pos.z + 1);
+        self.ensure_dense(pos);
+        if let DenseLookup::Cells { cap, cells } = &mut self.dense {
+            let idx = pos.x as usize
+                + cap[0] as usize * (pos.z as usize + cap[2] as usize * pos.y as usize);
+            cells[idx] = Some(block);
+        }
         self.blocks.insert(pos, block);
     }
 
     /// 删除一格方块（尺寸不回缩）。
     pub fn remove(&mut self, pos: BlockPos) -> Option<PhysicalBlock> {
+        if let DenseLookup::Cells { cap, cells } = &mut self.dense {
+            if pos.x < cap[0] && pos.y < cap[1] && pos.z < cap[2] {
+                let idx = pos.x as usize
+                    + cap[0] as usize * (pos.z as usize + cap[2] as usize * pos.y as usize);
+                cells[idx] = None;
+            }
+        }
         self.blocks.remove(&pos)
     }
 
@@ -298,7 +400,9 @@ impl PhysicalGrid {
             .collect();
         for (x, z) in columns {
             let floor = BlockPos::new(x, 0, z);
-            self.blocks.entry(floor).or_insert(PhysicalBlock::Stone);
+            if self.get(floor).is_none() {
+                self.set(floor, PhysicalBlock::Stone);
+            }
         }
     }
 
@@ -403,7 +507,7 @@ impl PhysicalGrid {
             .collect();
         for pos in dust {
             let [east, north, south, west] = self.expected_shapes(pos);
-            self.blocks.insert(
+            self.set(
                 pos,
                 PhysicalBlock::Dust {
                     east,
@@ -565,8 +669,21 @@ impl PhysicalGrid {
         false
     }
 
+    /// 导出为 Litematica `.litematic` 字节流。
+    /// Export this physical board as Litematica `.litematic` bytes.
+    pub fn to_litematic(&self, opts: &ExportOptions) -> Result<Vec<u8>, ExportError> {
+        let voxel = self.to_voxel();
+        litematic_bytes(&voxel, opts)
+    }
+
     /// 导出为 Sponge v3 `.schem` 字节流。
+    /// Export this physical board as Sponge v3 `.schem` bytes.
     pub fn to_sponge(&self, opts: &ExportOptions) -> Result<Vec<u8>, ExportError> {
+        let voxel = self.to_voxel();
+        sponge_bytes(&voxel, opts)
+    }
+
+    fn to_voxel(&self) -> VoxelGrid {
         let mut voxel = VoxelGrid::new(
             self.size[0].max(1),
             self.size[1].max(1),
@@ -575,7 +692,7 @@ impl PhysicalGrid {
         for (pos, block) in &self.blocks {
             voxel.set(pos.x, pos.y, pos.z, block.to_state());
         }
-        sponge_bytes(&voxel, opts)
+        voxel
     }
 }
 
@@ -912,5 +1029,27 @@ mod tests {
         let opts = ExportOptions::new("harness_bridge_rust");
         let bytes = grid.to_sponge(&opts).expect("export");
         assert!(bytes.len() > 100);
+    }
+
+    #[test]
+    fn bridge_demo_exports_litematic() {
+        use std::io::Read;
+
+        let grid = bridge_demo();
+        let opts = ExportOptions::new("harness_bridge_rust");
+        let bytes = grid.to_litematic(&opts).expect("export litematic");
+        assert_eq!(&bytes[..2], &[0x1f, 0x8b], "不是 gzip 流");
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(&bytes[..])
+            .read_to_end(&mut raw)
+            .expect("gunzip");
+        let (root_name, root) = crate::nbt::from_bytes(&raw).expect("parse nbt");
+        assert_eq!(root_name, "");
+        let crate::nbt::Tag::Compound(items) = root else {
+            panic!("根不是 compound");
+        };
+        assert!(items
+            .iter()
+            .any(|(name, tag)| name == "Regions" && matches!(tag, crate::nbt::Tag::Compound(_))));
     }
 }

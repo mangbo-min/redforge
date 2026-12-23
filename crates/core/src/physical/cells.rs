@@ -190,10 +190,7 @@ impl CellTemplate {
     /// 把模板写进主网格（`y=1`），返回带绝对坐标的实例。
     pub fn stamp(&self, grid: &mut PhysicalGrid, origin: (u32, u32)) -> CellInstance {
         for (dx, dz, block) in &self.blocks {
-            grid.set(
-                BlockPos::new(origin.0 + dx, 1, origin.1 + dz),
-                block.clone(),
-            );
+            grid.set(BlockPos::new(origin.0 + dx, 1, origin.1 + dz), *block);
         }
         let inputs = self
             .inputs
