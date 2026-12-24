@@ -106,6 +106,7 @@ fn inline_instance(
         subst.insert(port.name.clone(), wire_expr.clone());
         wires.push(Item::Wire {
             width: Some((width - 1, 0)),
+            array: None,
             name: wire_name,
             init: None,
             span,
@@ -292,11 +293,13 @@ impl Rewriter<'_> {
         match item {
             Item::Wire {
                 width,
+                array,
                 name,
                 init,
                 span,
             } => vec![Item::Wire {
                 width: *width,
+                array: *array,
                 name: format!("{}{}", self.prefix, name),
                 init: init.as_ref().map(|expr| self.expr(expr)),
                 span: *span,

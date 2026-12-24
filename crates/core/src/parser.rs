@@ -277,6 +277,8 @@ impl<'a> Parser<'a> {
         self.bump(); // wire / reg
         let width = self.parse_optional_range();
         let name = self.expect_ident()?;
+        // Optional unpacked array dimension after the name: `reg [7:0] mem [0:15];`
+        let array = self.parse_optional_range();
         let init = if self.eat_punct("=") {
             Some(self.parse_expr())
         } else {
@@ -285,6 +287,7 @@ impl<'a> Parser<'a> {
         self.expect_punct(";");
         Some(Item::Wire {
             width,
+            array,
             name,
             init,
             span,

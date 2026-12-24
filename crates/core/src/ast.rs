@@ -67,6 +67,8 @@ impl Port {
 pub enum Item {
     Wire {
         width: Option<(u32, u32)>,
+        /// Optional unpacked array bounds (for example `reg [7:0] mem [0:15];`).
+        array: Option<(u32, u32)>,
         name: String,
         init: Option<Expr>,
         span: Span,

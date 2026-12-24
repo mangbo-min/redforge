@@ -1,4 +1,4 @@
-﻿//! 语义检查与网表生成。
+//! 语义检查与网表生成。
 //!
 //! 覆盖 MVP 范围：
 //! * 组合逻辑：assign、always @(*)、if/else、case、拼接、位选
@@ -55,6 +55,30 @@ enum SignalKind {
     Wire,
 }
 
+/// Unpacked array metadata. Element `slot` occupies bits
+/// `slot * elem_width .. (slot + 1) * elem_width` in the flattened storage
+/// value, and its user-visible index is `lo + slot`.
+#[derive(Debug, Clone, Copy)]
+struct ArrayInfo {
+    lo: u32,
+    hi: u32,
+    elem_width: usize,
+}
+
+impl ArrayInfo {
+    fn len(self) -> usize {
+        (self.hi - self.lo + 1) as usize
+    }
+
+    fn index_at(self, slot: usize) -> u32 {
+        self.lo + slot as u32
+    }
+
+    fn total_width(self) -> usize {
+        self.elem_width * self.len()
+    }
+}
+
 struct Ctx<'a> {
     bag: &'a mut DiagBag,
     values: Vec<Value>,
@@ -62,6 +86,7 @@ struct Ctx<'a> {
     env: HashMap<String, usize>,
     widths: HashMap<String, usize>,
     kinds: HashMap<String, SignalKind>,
+    arrays: HashMap<String, ArrayInfo>,
     top: String,
 }
 
@@ -74,6 +99,7 @@ impl<'a> Ctx<'a> {
             env: HashMap::new(),
             widths: HashMap::new(),
             kinds: HashMap::new(),
+            arrays: HashMap::new(),
             top: String::new(),
         }
     }
@@ -98,11 +124,18 @@ impl<'a> Ctx<'a> {
         // 二、声明所有 wire / reg（允许先用后声明）
         for item in &module.items {
             if let Item::Wire {
-                width, name, span, ..
+                width,
+                array,
+                name,
+                span,
+                ..
             } = item
             {
                 let w = range_width(*width);
-                self.declare(name, w, SignalKind::Wire, *span);
+                match array {
+                    Some((a, b)) => self.declare_array(name, w, (*a, *b), *span),
+                    None => self.declare(name, w, SignalKind::Wire, *span),
+                }
             }
         }
 
@@ -110,9 +143,21 @@ impl<'a> Ctx<'a> {
         for item in &module.items {
             match item {
                 Item::Wire {
-                    name, init, span, ..
+                    array,
+                    name,
+                    init,
+                    span,
+                    ..
                 } => {
                     if let Some(rhs) = init {
+                        if array.is_some() {
+                            self.bag.error(
+                                "E3013",
+                                *span,
+                                format!("数组 `{}` 不支持整体初始化，请按元素赋值", name),
+                            );
+                            continue;
+                        }
                         let mut env = self.env.clone();
                         let v = self.lower(rhs, &env);
                         self.bind_lvalue(&Expr::ident(name.clone(), *span), v, *span, &mut env);
@@ -205,6 +250,50 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// 声明 unpacked 数组。数组在 IR 里压平成一条 `len * elem_width` 位的值，
+    /// 读写下标由 elaborate 降级为 Slice / Eq / Mux / Concat，不新增 IR Op。
+    fn declare_array(&mut self, name: &str, elem_width: usize, bounds: (u32, u32), span: Span) {
+        if self.widths.contains_key(name) {
+            self.bag
+                .error("E3001", span, format!("重复声明 `{}`", name));
+            return;
+        }
+        let lo = bounds.0.min(bounds.1);
+        let hi = bounds.0.max(bounds.1);
+        let len = hi as u64 - lo as u64 + 1;
+        let total = len.saturating_mul(elem_width as u64);
+        if total > 128 {
+            self.bag.error(
+                "E3013",
+                span,
+                format!(
+                    "数组 `{}` 总位宽 {} 超过 128 位上限（元素 {} 位 × {} 项）",
+                    name, total, elem_width, len
+                ),
+            );
+            return;
+        }
+        let info = ArrayInfo { lo, hi, elem_width };
+        let total = info.total_width();
+        self.arrays.insert(name.to_string(), info);
+        // `widths`/`kinds` 描述元素，整体存储宽度由 arrays + env 里的值表示。
+        self.widths.insert(name.to_string(), elem_width);
+        self.kinds.insert(name.to_string(), SignalKind::Wire);
+        let v = self.new_value(total, Driver::Const(0), Some(name.to_string()));
+        self.env.insert(name.to_string(), v);
+    }
+
+    fn array_at(&self, name: &str) -> Option<ArrayInfo> {
+        self.arrays.get(name).copied()
+    }
+
+    fn storage_width(&self, name: &str) -> usize {
+        match self.array_at(name) {
+            Some(info) => info.total_width(),
+            None => self.widths.get(name).copied().unwrap_or(1),
+        }
+    }
+
     fn new_value(&mut self, width: usize, driver: Driver, name: Option<String>) -> usize {
         let id = self.values.len();
         self.values.push(Value {
@@ -240,14 +329,21 @@ impl<'a> Ctx<'a> {
     // ---------- 表达式 ----------
     fn lower(&mut self, e: &Expr, env: &HashMap<String, usize>) -> usize {
         match &e.kind {
-            ExprKind::Ident(name) => match env.get(name).copied() {
-                Some(v) => v,
-                None => {
+            ExprKind::Ident(name) => {
+                if let Some(info) = self.array_at(name) {
                     self.bag
-                        .error("E3005", e.span, format!("未定义的信号 `{}`", name));
-                    self.new_const(1, 0)
+                        .error("E3013", e.span, format!("数组 `{}` 必须通过下标访问", name));
+                    return self.new_const(info.elem_width, 0);
                 }
-            },
+                match env.get(name).copied() {
+                    Some(v) => v,
+                    None => {
+                        self.bag
+                            .error("E3005", e.span, format!("未定义的信号 `{}`", name));
+                        self.new_const(1, 0)
+                    }
+                }
+            }
             ExprKind::Int { width, value } => self.new_const(*width as usize, *value),
             ExprKind::Str(_) => {
                 self.bag
@@ -315,28 +411,51 @@ impl<'a> Ctx<'a> {
                 self.new_gate(Op::Concat, ids, total, "concat")
             }
             ExprKind::Index(base, idx) => {
+                if let Some(name) = base.as_ident() {
+                    if let Some(info) = self.array_at(name) {
+                        return self.lower_array_read(name, info, idx, env);
+                    }
+                }
                 let bv = self.lower(base, env);
                 let iv = self.lower(idx, env);
-                let i = match self.const_of(iv) {
-                    Some(v) => v as u32,
-                    None => {
-                        self.bag.error("E3012", idx.span, "位索引必须是常量");
-                        0
-                    }
-                };
                 let bw = self.width_of(bv);
-                if i as usize >= bw {
-                    self.bag.warning(
-                        "W3002",
-                        e.span,
-                        format!("位索引 {} 超出声明的位宽 {}", i, bw),
-                    );
-                    return self.new_const(1, 0);
+                if let Some(i) = self.const_of(iv) {
+                    let i = i as u32;
+                    if i as usize >= bw {
+                        self.bag.warning(
+                            "W3002",
+                            e.span,
+                            format!("位索引 {} 超出声明的位宽 {}", i, bw),
+                        );
+                        return self.new_const(1, 0);
+                    }
+                    if let Some(c) = self.const_of(bv) {
+                        return self.new_const(1, (c >> i) & 1);
+                    }
+                    return self.new_gate(Op::Slice(i, i), vec![bv], 1, format!("bit{}", i));
                 }
-                if let Some(c) = self.const_of(bv) {
-                    return self.new_const(1, (c >> i) & 1);
+                // 动态位索引：逐位比较下标并用 Mux 选择；越界时返回 0。
+                let key_w = self
+                    .width_of(iv)
+                    .max(1)
+                    .max(bits_needed(bw.saturating_sub(1)));
+                let bc = self.const_of(bv);
+                let mut acc = self.new_const(1, 0);
+                for bit in (0..bw).rev() {
+                    let slice = match bc {
+                        Some(c) => self.new_const(1, (c >> bit) & 1),
+                        None => self.new_gate(
+                            Op::Slice(bit as u32, bit as u32),
+                            vec![bv],
+                            1,
+                            format!("bit{}", bit),
+                        ),
+                    };
+                    let key = self.new_const(key_w, bit as u128);
+                    let cond = self.eq_gate(iv, key, e.span);
+                    acc = self.new_gate(Op::Mux, vec![cond, slice, acc], 1, "bitmux");
                 }
-                self.new_gate(Op::Slice(i, i), vec![bv], 1, format!("bit{}", i))
+                acc
             }
             ExprKind::Slice(base, hi, lo) => {
                 let bv = self.lower(base, env);
@@ -375,6 +494,72 @@ impl<'a> Ctx<'a> {
                 self.new_const(1, 0)
             }
         }
+    }
+
+    /// 数组元素读取。槽位 `slot` 对应声明下标 `lo + slot`。
+    /// 常量下标直接切位；动态下标降级成 Eq + Mux 选择链，越界返回 0。
+    fn lower_array_read(
+        &mut self,
+        name: &str,
+        info: ArrayInfo,
+        idx: &Expr,
+        env: &HashMap<String, usize>,
+    ) -> usize {
+        let w = info.elem_width;
+        let bv = match env.get(name).copied() {
+            Some(v) => v,
+            None => {
+                self.bag
+                    .error("E3005", idx.span, format!("未定义的信号 `{}`", name));
+                return self.new_const(w, 0);
+            }
+        };
+        let iv = self.lower(idx, env);
+        let bc = self.const_of(bv);
+        if let Some(c) = self.const_of(iv) {
+            if c < info.lo as u128 || c > info.hi as u128 {
+                self.bag.warning(
+                    "W3002",
+                    idx.span,
+                    format!(
+                        "数组 `{}` 下标 {} 超出范围 [{}:{}]",
+                        name, c, info.hi, info.lo
+                    ),
+                );
+                return self.new_const(w, 0);
+            }
+            let slot = (c - info.lo as u128) as usize;
+            let lo = (slot * w) as u32;
+            let hi = ((slot + 1) * w - 1) as u32;
+            if let Some(cv) = bc {
+                return self.new_const(w, (cv >> lo) & mask(w));
+            }
+            return self.new_gate(
+                Op::Slice(hi, lo),
+                vec![bv],
+                w,
+                format!("{}_r{}", name, slot),
+            );
+        }
+        let key_w = self.width_of(iv).max(1).max(bits_needed(info.hi as usize));
+        let mut acc = self.new_const(w, 0);
+        for slot in (0..info.len()).rev() {
+            let lo = (slot * w) as u32;
+            let hi = ((slot + 1) * w - 1) as u32;
+            let el = match bc {
+                Some(cv) => self.new_const(w, (cv >> lo) & mask(w)),
+                None => self.new_gate(
+                    Op::Slice(hi, lo),
+                    vec![bv],
+                    w,
+                    format!("{}_r{}", name, slot),
+                ),
+            };
+            let key = self.new_const(key_w, info.index_at(slot) as u128);
+            let cond = self.eq_gate(iv, key, idx.span);
+            acc = self.new_gate(Op::Mux, vec![cond, el, acc], w, format!("{}_rd", name));
+        }
+        acc
     }
 
     fn lower_unary(&mut self, op: UnOp, av: usize, _span: Span) -> usize {
@@ -505,6 +690,11 @@ impl<'a> Ctx<'a> {
     fn bind_lvalue(&mut self, lhs: &Expr, v: usize, span: Span, env: &mut HashMap<String, usize>) {
         match &lhs.kind {
             ExprKind::Ident(name) => {
+                if self.array_at(name).is_some() {
+                    self.bag
+                        .error("E3013", span, format!("数组 `{}` 必须按元素下标赋值", name));
+                    return;
+                }
                 if self.kinds.get(name) == Some(&SignalKind::Input) {
                     self.bag
                         .error("E3008", span, format!("不能对输入端口 `{}` 赋值", name));
@@ -527,60 +717,57 @@ impl<'a> Ctx<'a> {
                 env.insert(name.clone(), fitted);
             }
             ExprKind::Index(base, idx) => {
-                let name = match base.as_ident() {
-                    Some(n) => n.to_string(),
-                    None => {
-                        self.bag.error("E3009", span, "位选左值只能作用于信号名");
-                        return;
+                if let Some(name) = base.as_ident() {
+                    let name = name.to_string();
+                    if let Some(info) = self.array_at(&name) {
+                        self.bind_array_lvalue(&name, info, idx, v, lhs.span, env);
+                    } else {
+                        let width = self.width_of_name(&name, lhs.span);
+                        let old = env
+                            .get(&name)
+                            .copied()
+                            .unwrap_or_else(|| self.new_const(width, 0));
+                        let merged = self.write_bit_value(old, width, idx, v, lhs.span, env);
+                        env.insert(name, merged);
                     }
-                };
-                let i = match &idx.kind {
-                    ExprKind::Int { value, .. } => *value as u32,
-                    _ => {
-                        self.bag.error("E3012", idx.span, "位索引必须是常量");
-                        return;
-                    }
-                };
-                let width = self.width_of_name(&name, span);
-                if i as usize >= width {
-                    self.bag.warning(
-                        "W3002",
-                        lhs.span,
-                        format!("位索引 {} 超出声明的位宽 {}", i, width),
-                    );
                     return;
                 }
-                let old = env
-                    .get(&name)
-                    .copied()
-                    .unwrap_or_else(|| self.new_const(width, 0));
-                let merged = self.replace_bits(old, i, i, v, width);
-                env.insert(name, merged);
+                // 数组元素内部的位写：`mem[addr][bit] = value`。
+                if let Some((name, info, arr_idx)) = self.array_element_index(base) {
+                    let old_el = self.lower_array_read(&name, info, arr_idx, env);
+                    let new_el =
+                        self.write_bit_value(old_el, info.elem_width, idx, v, lhs.span, env);
+                    self.bind_array_lvalue(&name, info, arr_idx, new_el, lhs.span, env);
+                    return;
+                }
+                self.bag.error("E3009", span, "位选左值只能作用于信号名");
             }
             ExprKind::Slice(base, hi, lo) => {
-                let name = match base.as_ident() {
-                    Some(n) => n.to_string(),
-                    None => {
-                        self.bag.error("E3009", span, "位选左值只能作用于信号名");
-                        return;
+                if let Some(name) = base.as_ident() {
+                    let name = name.to_string();
+                    let width = self.width_of_name(&name, lhs.span);
+                    let old = env
+                        .get(&name)
+                        .copied()
+                        .unwrap_or_else(|| self.new_const(width, 0));
+                    if let Some(merged) = self.write_slice_value(old, width, *hi, *lo, v, lhs.span)
+                    {
+                        env.insert(name, merged);
                     }
-                };
-                let (mut hi, mut lo) = (*hi, *lo);
-                if hi < lo {
-                    std::mem::swap(&mut hi, &mut lo);
-                }
-                let width = self.width_of_name(&name, span);
-                if hi as usize >= width {
-                    self.bag
-                        .warning("W3002", lhs.span, format!("位选超出声明的位宽 {}", width));
                     return;
                 }
-                let old = env
-                    .get(&name)
-                    .copied()
-                    .unwrap_or_else(|| self.new_const(width, 0));
-                let merged = self.replace_bits(old, hi, lo, v, width);
-                env.insert(name, merged);
+                // 数组元素内部的位段写：`mem[addr][hi:lo] = value`。
+                if let Some((name, info, arr_idx)) = self.array_element_index(base) {
+                    let old_el = self.lower_array_read(&name, info, arr_idx, env);
+                    let Some(new_el) =
+                        self.write_slice_value(old_el, info.elem_width, *hi, *lo, v, lhs.span)
+                    else {
+                        return;
+                    };
+                    self.bind_array_lvalue(&name, info, arr_idx, new_el, lhs.span, env);
+                    return;
+                }
+                self.bag.error("E3009", span, "位选左值只能作用于信号名");
             }
             ExprKind::Concat(parts) => {
                 let total: usize = parts.iter().map(|p| self.expr_width(p)).sum();
@@ -603,6 +790,139 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// 数组元素写入：常量下标直接替换对应槽位；动态下标为每个槽位生成
+    /// `Eq(addr, slot) ? new : old` 再拼接，越界地址自然保持原值（no-op）。
+    fn bind_array_lvalue(
+        &mut self,
+        name: &str,
+        info: ArrayInfo,
+        idx: &Expr,
+        v: usize,
+        span: Span,
+        env: &mut HashMap<String, usize>,
+    ) {
+        let total = info.total_width();
+        let old = env
+            .get(name)
+            .copied()
+            .unwrap_or_else(|| self.new_const(total, 0));
+        let iv = self.lower(idx, env);
+        let val = self.fit_width(v, info.elem_width, span);
+        if let Some(c) = self.const_of(iv) {
+            if c < info.lo as u128 || c > info.hi as u128 {
+                self.bag.warning(
+                    "W3002",
+                    span,
+                    format!(
+                        "数组 `{}` 下标 {} 超出范围 [{}:{}]",
+                        name, c, info.hi, info.lo
+                    ),
+                );
+                return;
+            }
+            let slot = (c - info.lo as u128) as usize;
+            let w = info.elem_width;
+            let lo = (slot * w) as u32;
+            let hi = ((slot + 1) * w - 1) as u32;
+            let merged = self.replace_bits(old, hi, lo, val, total);
+            env.insert(name.to_string(), merged);
+            return;
+        }
+        let key_w = self.width_of(iv).max(1).max(bits_needed(info.hi as usize));
+        let mut parts: Vec<usize> = Vec::with_capacity(info.len());
+        for slot in (0..info.len()).rev() {
+            let w = info.elem_width;
+            let lo = (slot * w) as u32;
+            let hi = ((slot + 1) * w - 1) as u32;
+            let old_el = self.new_gate(
+                Op::Slice(hi, lo),
+                vec![old],
+                w,
+                format!("{}_old{}", name, slot),
+            );
+            let key = self.new_const(key_w, info.index_at(slot) as u128);
+            let cond = self.eq_gate(iv, key, span);
+            let new_el = self.new_gate(Op::Mux, vec![cond, val, old_el], w, format!("{}_wr", name));
+            parts.push(new_el);
+        }
+        let merged = self.new_gate(Op::Concat, parts, total, format!("{}_next", name));
+        env.insert(name.to_string(), merged);
+    }
+
+    /// 若 `base` 本身是数组元素访问（`mem[idx]`），返回数组名、元数据与下标表达式。
+    fn array_element_index<'b>(&self, base: &'b Expr) -> Option<(String, ArrayInfo, &'b Expr)> {
+        let ExprKind::Index(outer, arr_idx) = &base.kind else {
+            return None;
+        };
+        let name = outer.as_ident()?;
+        let info = self.array_at(name)?;
+        Some((name.to_string(), info, arr_idx))
+    }
+
+    /// 打包向量单个位写入的纯值版本：返回更新后的向量值。
+    /// 动态下标展开为逐位 `Mux` 选择；越界常量下标告警并保持原值。
+    fn write_bit_value(
+        &mut self,
+        old: usize,
+        width: usize,
+        idx: &Expr,
+        v: usize,
+        span: Span,
+        env: &HashMap<String, usize>,
+    ) -> usize {
+        let iv = self.lower(idx, env);
+        let val = self.fit_width(v, 1, span);
+        if let Some(c) = self.const_of(iv) {
+            let i = c as u32;
+            if i as usize >= width {
+                self.bag.warning(
+                    "W3002",
+                    span,
+                    format!("位索引 {} 超出声明的位宽 {}", i, width),
+                );
+                return old;
+            }
+            return self.replace_bits(old, i, i, val, width);
+        }
+        let key_w = self
+            .width_of(iv)
+            .max(1)
+            .max(bits_needed(width.saturating_sub(1)));
+        let mut parts: Vec<usize> = Vec::with_capacity(width);
+        for bit in (0..width).rev() {
+            let old_bit = self.new_gate(
+                Op::Slice(bit as u32, bit as u32),
+                vec![old],
+                1,
+                format!("bit{}", bit),
+            );
+            let key = self.new_const(key_w, bit as u128);
+            let cond = self.eq_gate(iv, key, span);
+            let new_bit = self.new_gate(Op::Mux, vec![cond, val, old_bit], 1, "bitwr");
+            parts.push(new_bit);
+        }
+        self.new_gate(Op::Concat, parts, width, "bitnext")
+    }
+
+    /// 打包向量位段写入的纯值版本；越界时告警并返回 `None`。
+    fn write_slice_value(
+        &mut self,
+        old: usize,
+        width: usize,
+        hi: u32,
+        lo: u32,
+        v: usize,
+        span: Span,
+    ) -> Option<usize> {
+        let (hi, lo) = if hi < lo { (lo, hi) } else { (hi, lo) };
+        if hi as usize >= width {
+            self.bag
+                .warning("W3002", span, format!("位选超出声明的位宽 {}", width));
+            return None;
+        }
+        Some(self.replace_bits(old, hi, lo, v, width))
+    }
+
     fn width_of_name(&mut self, name: &str, span: Span) -> usize {
         match self.widths.get(name).copied() {
             Some(w) => w,
@@ -618,7 +938,7 @@ impl<'a> Ctx<'a> {
         let mut parts: Vec<usize> = Vec::new();
         if (hi as usize) + 1 < total {
             parts.push(self.new_gate(
-                Op::Slice(hi + 1, (total - 1) as u32),
+                Op::Slice((total - 1) as u32, hi + 1),
                 vec![old],
                 total - (hi as usize) - 1,
                 "hi",
@@ -771,7 +1091,9 @@ impl<'a> Ctx<'a> {
         // 先为每个目标建立 DFF 占位值，使 `state <= state` 这类自引用读到寄存器输出。
         let mut placeholders: Vec<(String, usize, usize)> = Vec::new(); // (name, width, gate_idx)
         for name in &targets {
-            let width = self.widths[name];
+            // 数组目标必须为整块存储建 DFF（元素宽度 × 元素数），
+            // 块内的动态写再通过 Mux 更新对应元素。
+            let width = self.storage_width(name);
             let gi = self.gates.len();
             self.gates.push(Gate {
                 op: Op::Dff,
@@ -850,7 +1172,10 @@ impl<'a> Ctx<'a> {
 
     fn expr_width(&self, e: &Expr) -> usize {
         match &e.kind {
-            ExprKind::Ident(n) => self.widths.get(n).copied().unwrap_or(1),
+            ExprKind::Ident(n) => match self.array_at(n) {
+                Some(info) => info.elem_width,
+                None => self.widths.get(n).copied().unwrap_or(1),
+            },
             ExprKind::Int { width, .. } => (*width).max(1) as usize,
             ExprKind::Index(..) => 1,
             ExprKind::Slice(_, hi, lo) => (*hi as usize).saturating_sub(*lo as usize) + 1,
@@ -926,6 +1251,11 @@ fn range_width(r: Option<(u32, u32)>) -> usize {
         }
         None => 1,
     }
+}
+
+fn bits_needed(max_value: usize) -> usize {
+    let v = max_value.min(u32::MAX as usize) as u32;
+    (32 - v.leading_zeros()).max(1) as usize
 }
 
 fn mask(width: usize) -> u128 {

@@ -54,7 +54,7 @@ redforge/
 │       ├── src/studio.rs  本地图形工作台 HTTP 服务
 │       ├── src/engine.rs  Studio 与 MCP 共用的分析引擎
 │       ├── src/mcp.rs     MCP Server（stdio JSON-RPC）
-│       ├── src/lsp.rs     LSP Server（stdio，实时诊断 + 补全）
+│       ├── src/lsp.rs     LSP Server（stdio，诊断/补全/跳转/重命名/格式化）
 │       └── assets/        内嵌的编辑器页面（HTML/CSS/JS，无外部 CDN）
 ├── examples/           可运行的 DSL 示例
 │   ├── adder4.rf       4 位行波进位加法器（大设计布线基线，可物理布通）
@@ -504,19 +504,23 @@ AI 的推荐流程是：读文档 → 写 `.rf` → `check` 读诊断修复 → 
 
 ## 编辑器语言服务（M1-d）
 
-`redforge lsp` 通过 stdio 提供最小 LSP：
+`redforge lsp` 通过 stdio 提供 LSP：
 
 - 打开、修改、保存 `.rf` 时重新编译，推送 `textDocument/publishDiagnostics`；
-- 诊断行列号从编译器的 1-based 转成 LSP 的 0-based；
-- `textDocument/completion` 提供关键字和当前文件里声明的信号名。
+- 诊断与跳转位置使用 LSP 的 0-based 行号和 UTF-16 列号；
+- `textDocument/completion` 提供关键字、模块名和当前文件声明的信号名；
+- `textDocument/definition` / `references` 支持跨已打开文件的模块、端口、实例和信号跳转/查找；
+- `textDocument/prepareRename` / `rename` 支持同作用域符号重命名，拒绝非法标识符与作用域内重名；
+- `textDocument/formatting` 按花括号层级缩进，保留块注释与多行字符串。
 
 ```powershell
 redforge lsp --dir C:\path\to\project
 ```
 
 在 VS Code 或其他支持 LSP 的编辑器里把 `redforge lsp --dir <工程>` 配成语言服务器
-即可看到实时错误下划线。定义跳转、跨文件索引尚未实现。细节见
-[LSP 说明](docs/lsp.md) 与 [ADR-0009](docs/adr/0009-lsp-server.md)。
+即可获得实时诊断、跳转、引用和格式化。索引基于词法与声明扫描，作用域覆盖已打开的
+文件，补全不区分上下文；完整边界见 [LSP 说明](docs/lsp.md) 与
+[ADR-0009](docs/adr/0009-lsp-server.md)。
 
 ## 结构可视化导出（M3-a，保留）
 
@@ -551,7 +555,8 @@ redforge lsp --dir C:\path\to\project
 | `always @(*)`、`if/else`、`case` | ✅ |
 | `always @(posedge clk [or negedge rst_n])` → DFF | ✅ |
 | 白话运算符 `and` / `or` / `xor` / `not` | ✅（M5-b） |
-| 位选 `a[3]`、`a[7:0]`、拼接 `{a,b}` | ✅ |
+| 位选 `a[3]`、`a[7:0]`、拼接 `{a,b}` | ✅（含动态位索引 `a[i]`） |
+| unpacked 数组 `reg [7:0] mem [0:15];` | ✅（静态/动态读写，降级为 Mux，总宽 ≤128 位） |
 | 位宽推断、常量折叠、截断告警 | ✅ |
 | `@redstone(...)` 属性解析 | ✅（尚未参与布局） |
 | 位级展开（加法 / 比较 / 移位 / ≤16 位乘法） | ✅ |
@@ -566,7 +571,7 @@ redforge lsp --dir C:\path\to\project
 | 多文件工程与文件级诊断 | ✅（M5-b） |
 | Studio 工程树 / 积木编辑器 / 波形 / 构建失败定位 | ✅（M5-b） |
 | MCP Server（stdio）与 AI 工具集 | ✅（M6） |
-| LSP 实时诊断 + 补全 | ✅（M1-d，定义跳转待补） |
+| LSP 实时诊断 + 补全 + 跳转/引用/重命名/格式化 | ✅（M1-d，基于已打开文件的词法索引） |
 | `cell` 标准单元实例化 | ⏳ 后续 |
 | `for` 循环 / 函数调用 | ⏳ 后续 |
 | 多模块层次化实例化 | ✅（M5-b） |
@@ -607,7 +612,7 @@ node vanilla\features.js
 - [x] M1-a 词法 / 语法 / AST
 - [x] M1-b 语义检查 / 位宽推断 / 常量折叠
 - [x] M1-c 网表 IR 与统计报告
-- [x] M1-d LSP 语言服务（实时诊断 + 关键字/信号补全；定义跳转待补）
+- [x] M1-d LSP 语言服务（实时诊断、补全、定义/引用、重命名、格式化）
 - [x] M2-a 标准单元库（JSON + 内置 9 单元）
 - [x] M2-b 位级展开与技术映射
 - [x] M2-c 模板化布局与规则布线
