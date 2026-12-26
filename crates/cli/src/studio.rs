@@ -630,7 +630,7 @@ fn physical_response(request: &Request, root: &Path) -> Response {
     }
 }
 
-/// 点阵屏面板：构建 4×4 / 16×16 板子，可选导出 `.schem` / `.litematic` / spec。
+/// 点阵屏面板：构建 4×4 / 8×8 / 16×16 板子，可选导出 `.schem` / `.litematic` / spec。
 fn dot_matrix_response(request: &Request, root: &Path) -> Response {
     let body: DotMatrixRequest = match parse_json(request) {
         Ok(v) => v,
@@ -1537,10 +1537,10 @@ mod tests {
         assert_eq!(spec["advanceTicks"], 200);
         assert_eq!(spec["cases"].as_array().unwrap().len(), 2);
 
-        let bad = route(&post("/api/dot_matrix", r#"{"size":8}"#), &root);
+        let bad = route(&post("/api/dot_matrix", r#"{"size":5}"#), &root);
         let bad = body_json(&bad);
         assert_eq!(bad["ok"], false);
-        assert!(bad["error"].as_str().unwrap().contains("4 或 16"));
+        assert!(bad["error"].as_str().unwrap().contains("4、8 或 16"));
         assert!(body_json(&route(
             &post("/api/dot_matrix", r#"{"size":4,"origin":"1,2"}"#),
             &root

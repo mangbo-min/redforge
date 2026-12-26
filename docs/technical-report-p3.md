@@ -1,13 +1,18 @@
-# P3 技术报告：4×4 / 16×16 点阵屏（帧缓冲 + 扫描显示控制器）
+# P3 技术报告：4×4 / 8×8 / 16×16 点阵屏（帧缓冲 + 扫描显示控制器）
 
-- 日期：2026-12-23
+- 日期：2026-12-23（8×8 扩展：2026-12-26）
 - 相关：[ADR-0010](adr/0010-dot-matrix.md)、[M5-a 技术报告 §4.4 / §7](technical-report-m5a.md)
 
 > English summary: P3 is an independent monochrome display subsystem. The host
 > writes the frame buffer only through `clk/rst/we + addr/data`, while the
 > display controller scans rows and drives the redstone lamps. The accepted
 > 4×4 MVP uses 16 repeater-latch pixel tiles and a 2-bit Johnson scan counter
-> (35 nets, 143×4×167, 10 781 blocks, 200 ticks per spec step). The 16×16
+> (35 nets, 143×4×167, 10 781 blocks, 200 ticks per spec step). The 8×8
+> extension reuses the proven 16×16 split floorplan core with a 3-bit
+> synchronous binary scan counter, low-pair 2→4 row/write predecoders, and
+> high-bit `disp_en` gating (55 standard gates + 3 DFFs, 104 nets,
+> 271×4×341, 34 617 blocks, 14 inputs, 64 lamps, 400 ticks per spec step).
+> The 16×16
 > extension reuses the same tiles with a 4-bit synchronous binary counter,
 > two-stage 2→4 row/write predecoders, and 139 gates + 4 DFFs (166 nets,
 > 334×4×405, 71 624 blocks, 23 inputs, 256 lamps, 400 ticks per spec step).
@@ -18,24 +23,29 @@
 > binary counter can flip several bits at once, display latches are blanked by
 > `disp_en` (a 14-stage inverter chain gating `hi{k}_g`) while the DFF `lock_b`
 > path goes through a 4-inverter delay buffer. `rst` clears only the scan phase;
-> the 16×16 spec begins each case with an explicit 84-step bus clear so
-> acceptance is independent of hot-paste latch contents. Both boards export
+> the 8×8 and 16×16 specs begin each case with an explicit 43-/84-step bus clear
+> so acceptance is independent of hot-paste latch contents. All boards export
 > Sponge `.schem`, Litematica `.litematic`, and harness timing specs. Final
-> verdict: MCHPRS and official 1.20.4 both pass 2/2 for both sizes; the 16×16
-> spec runs at 400 ticks per step (down from 800).
+> verdict: MCHPRS and official 1.20.4 both pass 2/2 for all three sizes; the
+> 8×8 and 16×16 specs run at 400 ticks per step (down from 800 for 16×16).
 
 ## 1. 目标与范围
 
 P3 点阵屏是独立项目，要求自带帧缓冲/显存，主电路只通过写总线改显存，
 扫描刷新和红石灯驱动由显示控制器负责（`docs/technical-report-m5a.md` §4.4、§7）。
 
-本次交付两个尺寸，共用同一套像素瓦片、写总线时序和协商式布线：
+本次交付三个尺寸，共用同一套像素瓦片、写总线时序和协商式布线：
 
 - **4×4 单色（已验收 MVP）**，1 位/像素，16 盏红石灯；
   - 端口：`clk`、`rst`、`we`、`addr[1:0]`、`data[3:0]`，共 9 个拉杆；
   - 显存 4 行 × 4 位，`we=1` 时 `addr` 选中的行对 `data` 透明，`we=0` 锁存；
   - 2 位 Johnson 计数器在 `clk` 上升沿按 `0→1→2→3→0` 扫描；
   - `rst=1` 的 `clk` 上升沿把扫描计数器同步清零到 `row0`。
+- **8×8 单色（第 3 项扩展）**，1 位/像素，64 盏红石灯；
+  - 端口：`clk`、`rst`、`we`、`addr[2:0]`、`data[7:0]`，共 14 个拉杆；
+  - 显存与显示锁存均为 8 行 × 8 位；3 位同步二进制计数器 + 低两位 2→4
+    行/写预译码 + 最高位 `disp_en` / `we` 门控；
+  - 复用 16×16 分半低延迟布局核心与 14 级消隐链，每步 400 tick。
 - **16×16 单色**，1 位/像素，256 盏红石灯；
   - 端口：`clk`、`rst`、`we`、`addr[3:0]`、`data[15:0]`，共 23 个拉杆；
   - 显存 16 行 × 16 位，加独立显示锁存阵列；
@@ -43,9 +53,10 @@ P3 点阵屏是独立项目，要求自带帧缓冲/显存，主电路只通过�
   - 显示消隐链避免二进制计数器多位翻转时的译码毛刺；
   - 同样的同步 `rst` 清零到 `row0`。
 
-不在范围内：8×8、灰度/彩色、通用显存编译器。点阵屏作为独立面板接入 CLI / MCP /
-Studio（§4.6），不依赖 DSL 画布；更多尺寸与通用显存留给后续里程碑，见 §6。DSL 的
-unpacked 数组与动态位索引已在 P3 第 6 项独立补齐，但本文的点阵模块仍不依赖它们。
+不在范围内：32×32 及以上更大阵列、灰度/彩色、通用显存编译器。点阵屏作为独立面板
+接入 CLI / MCP / Studio（§4.6），不依赖 DSL 画布；更多尺寸与通用显存留给后续里程碑，
+见 §6。DSL 的 unpacked 数组与动态位索引已在 P3 第 6 项独立补齐，但本文的点阵模块仍
+不依赖它们。
 
 ## 2. 硬件结构
 
@@ -131,6 +142,34 @@ unpacked 数组与动态位索引已在 P3 第 6 项独立补齐，但本文的�
 | 刻意锁定中继器坐标 | 1040（256 像素瓦片 × 4 + 4 DFF × 4） |
 | release 构建耗时 | 约 17 秒（协商路由 9 轮收敛） |
 | 验收步长 | 400 tick/步（见 §3.7） |
+
+**8×8 扫描控制器与几何**
+
+- 3 位同步二进制计数器由 3 个中继器主从 DFF 组成：`q1' = q1 xor q0`、
+  `q2' = q2 xor (q1&q0)`，每个 XOR 用 4 个 NAND；`rst` 经 `nrst` 与各 D 输入
+  相与，在 `clk` 上升沿同步清零到 `row0`。`q10 = q1&q0` 同时作为低两位预译码
+  `lo3` 与 bit2 进位，复用同一个 AND 门。
+- 行选通仍按上下/左右分半：`lo0..lo2/q10` 为低两位 2→4 预译码；最高位直接
+  用 `q2` / `nq2` 经 `disp_en` 门控为 `hi0_g` / `hi1_g`（上半 4 行 / 下半 4 行），
+  省去 16×16 的高位预译码 AND 门；每行中央通道仍放 `lock_dl/lock_dr` 与
+  `lock_vl/lock_vr` 四个局部 NAND（`lock_d* = NAND(hi_g[r/4], lo[r%4])`）。
+- 写地址对 `addr[2:0]` 反相后，低两位 2→4 预译码为 `alo0..3`，最高位与 `we`
+  门控为 `we_hi0/1 = AND(we, na2/a2)`，再经每行局部写入 NAND 驱动左右半行。
+- 阵列与布局直接复用 16×16 已验证核心：只取 16×16 的上半前 4 行（`z=16..64`）、
+  下半前 4 行（`z=286..334`）与左右各前 4 列（`x=24..72` / `216..264`），
+  像素瓦片重合于 16×16 网格子集；DFF、选通链、14 级消隐链、预译码门位置与
+  16×16 一致，因此构建更快且最坏走线不更远。每步预算确定为 400 tick。
+- 共 3 个 DFF、55 个标准逻辑门、104 条布线网络。8×8 产物几何：
+
+| 项目 | 数值 |
+| --- | --- |
+| 板面尺寸 | 271 × 4 × 341 |
+| 方块数 | 34 617 |
+| 布线网络数 | 104 |
+| 端口位 | 14 输入（拉杆）/ 64 输出（灯） |
+| 刻意锁定中继器坐标 | 268（64 像素瓦片 × 4 + 3 DFF × 4） |
+| release 构建耗时 | 约 7 秒 |
+| 验收步长 | 400 tick/步 |
 
 ### 2.4 16×16 协商布线适配
 
@@ -307,6 +346,10 @@ watchdog（此前一次运行在 case 切换时超时崩溃）。该清理只影
   `cargo test --release -p redforge-core --lib dot_matrix_16x16 -- --ignored`。
   实测约 17 秒通过，断言 23 输入、256 像素、166 网络、`334 × 4 × 405`、
   71 624 方块、1040 个刻意锁定坐标，以及全部 256 个灯位坐标和 23 个拉杆坐标。
+- 8×8 全量构建测试同样标为 `#[ignore]`，release 下显式运行：
+  `cargo test --release -p redforge-core --lib dot_matrix_8x8 -- --ignored`。
+  实测约 7 秒通过，断言 14 输入、64 像素、104 网络、`271 × 4 × 341`、
+  34 617 方块、268 个刻意锁定坐标，以及全部 64 个灯位坐标和 14 个拉杆坐标。
 - `bridge_demo_exports_litematic` 验证 `PhysicalGrid::to_litematic` 输出 gzip
   NBT 且包含 `Regions` 复合标签。
 
@@ -327,14 +370,22 @@ watchdog（此前一次运行在 case 切换时超时崩溃）。该清理只影
   显存、显示锁存、4 位二进制计数器；初始化步骤不检查输出（空 `expect`），
   只在清零并扫描完整一圈后断言全灭。生成的 `.schem`、spec、`.litematic` 由
   同一构建器和生成器确定性产出。
+- `specs/dot_matrix_8x8.json`：14 输入、64 灯输出、2 个用例共 165 步
+  （95 + 70；每例前 43 步为显存清零初始化，之后是 52 / 27 步测试），每步
+  400 tick。两个用例验证与 16×16 相同的写满整帧/单行改写和 `we=0` 门控行为，
+  模型按 3 位同步二进制计数器推进扫描；`.schem`/spec/`.litematic` 哈希见 §4.4。
 
 ### 4.3 验收结果
 
-| 环境 | 4×4 | 16×16 |
-| --- | --- | --- |
-| MCHPRS（`RF_ORIGIN=612,80,612 node run_spec.js ...`） | **PASS 2/2** | **PASS 2/2**（301 步，0 失败） |
-| 官方 1.20.4（`node vanilla\run_vanilla_spec.js ...`） | **PASS 2/2**（每步 200 tick） | **PASS 2/2**（每步 400 tick，`RF_TICK_RATE=500`，284.7 秒） |
+| 环境 | 4×4 | 8×8 | 16×16 |
+| --- | --- | --- | --- |
+| MCHPRS（`RF_ORIGIN=612,80,612 node run_spec.js ...`） | **PASS 2/2** | **PASS 2/2**（165 步，0 失败） | **PASS 2/2**（301 步，0 失败） |
+| 官方 1.20.4（`node vanilla\run_vanilla_spec.js ...`） | **PASS 2/2**（每步 200 tick） | **PASS 2/2**（每步 400 tick，`RF_TICK_RATE=500`，180.7 秒） | **PASS 2/2**（每步 400 tick，`RF_TICK_RATE=500`，284.7 秒） |
 
+官方 8×8 命令：
+`$env:RF_TICK_RATE="500"; node vanilla\run_vanilla_spec.js specs\dot_matrix_8x8.json --base 10000,-60,4000`，
+base 为 `10000,-60,4000`；MCHPRS 8×8 命令：
+`$env:RF_ORIGIN="612,80,612"; node run_spec.js specs\dot_matrix_8x8.json`。
 官方 16×16 命令：
 `$env:RF_TICK_RATE="500"; node vanilla\run_vanilla_spec.js specs\dot_matrix_16x16.json --base 9000,-60,4000`，
 base 为 `9000,-60,4000`；MCHPRS 16×16 命令：
@@ -347,6 +398,9 @@ base 为 `9000,-60,4000`；MCHPRS 16×16 命令：
 | `schems/dot_matrix_4x4.schem` | `D65A37470068BADE` | 4×4 已验收，未改动 |
 | `specs/dot_matrix_4x4.json` | `5FC93AE6B2CCA50E` | 4×4 已验收，未改动 |
 | `schems/dot_matrix_4x4.litematic` | `C62CFFD7F9075094` | 4×4 Litematica 投影 |
+| `schems/dot_matrix_8x8.schem` | `514563E5E02001A5` | 8×8 复用分半布局核心，确定性复现 |
+| `specs/dot_matrix_8x8.json` | `2F034931DF2B15EA` | 8×8 含 43 步清零初始化，每步 400 tick |
+| `schems/dot_matrix_8x8.litematic` | `21B06D5E329C16AB` | 8×8 Litematica 投影 |
 | `schems/dot_matrix_16x16.schem` | `CCD804E643EE921C` | 16×16 低延迟布局，确定性复现 |
 | `specs/dot_matrix_16x16.json` | `23690147E1CF4503` | 16×16 含 84 步清零初始化，每步 400 tick |
 | `schems/dot_matrix_16x16.litematic` | `F80C539D911925FC` | 16×16 Litematica 投影 |
@@ -359,29 +413,36 @@ base 为 `9000,-60,4000`；MCHPRS 16×16 命令：
 ### 4.5 复现
 
 ```powershell
-# 生成 4×4 / 16×16 的 .schem、.litematic 与时序 spec（构建产物）
+# 生成 4×4 / 8×8 / 16×16 的 .schem、.litematic 与时序 spec（构建产物）
 cd redforge
 cargo run --release -p redforge-core --example dot_matrix -- --size 4 -- `
   ..\redstone-harness\schems\dot_matrix_4x4.schem `
   ..\redstone-harness\specs\dot_matrix_4x4.json `
   ..\redstone-harness\schems\dot_matrix_4x4.litematic
+cargo run --release -p redforge-core --example dot_matrix -- --size 8 -- `
+  ..\redstone-harness\schems\dot_matrix_8x8.schem `
+  ..\redstone-harness\specs\dot_matrix_8x8.json `
+  ..\redstone-harness\schems\dot_matrix_8x8.litematic
 cargo run --release -p redforge-core --example dot_matrix -- --size 16 -- `
   ..\redstone-harness\schems\dot_matrix_16x16.schem `
   ..\redstone-harness\specs\dot_matrix_16x16.json `
   ..\redstone-harness\schems\dot_matrix_16x16.litematic
 
-# 16×16 release 全量构建单测
+# 8×8 / 16×16 release 全量构建单测
+cargo test --release -p redforge-core --lib dot_matrix_8x8 -- --ignored
 cargo test --release -p redforge-core --lib dot_matrix_16x16 -- --ignored
 
 # MCHPRS 快速回归
 cd ..\redstone-harness
 $env:RF_ORIGIN = "612,80,612"
 node run_spec.js specs\dot_matrix_4x4.json
+node run_spec.js specs\dot_matrix_8x8.json
 node run_spec.js specs\dot_matrix_16x16.json
 
 # 官方 1.20.4 最终裁决
 node vanilla\run_vanilla_spec.js specs\dot_matrix_4x4.json --base 8000,80,3000
 $env:RF_TICK_RATE = "500"
+node vanilla\run_vanilla_spec.js specs\dot_matrix_8x8.json --base 10000,-60,4000
 node vanilla\run_vanilla_spec.js specs\dot_matrix_16x16.json --base 9000,-60,4000
 ```
 
@@ -394,7 +455,7 @@ node vanilla\run_vanilla_spec.js specs\dot_matrix_16x16.json --base 9000,-60,400
   （`build_spec_with_origin`、`ticks_for`、`resolve_origin`）；
 - `crates/cli/src/dot_matrix.rs`：共享的尺寸解析、构建、产物写出、端口坐标与
   路径校验；
-- **CLI**：`redforge dot_matrix [--size 4|16] [-o BASE] [--origin x,y,z]`，写出
+- **CLI**：`redforge dot_matrix [--size 4|8|16] [-o BASE] [--origin x,y,z]`，写出
   `BASE.schem` / `BASE.json` / `BASE.litematic`，默认基名
   `dot_matrix_<dim>`；`-o` 可用 `.schem` 等已知扩展名或纯基名；
 - **MCP**：`redforge_dot_matrix { size, save, out, origin }`，返回 `dotMatrix`
@@ -410,24 +471,24 @@ node vanilla\run_vanilla_spec.js specs\dot_matrix_16x16.json --base 9000,-60,400
 
 - 需要显式 `rst` 脉冲确定扫描起始相位；不提供上电自动复位保证。
 - `rst` 只清计数器相位，不清显存/显示锁存。4×4 spec 依赖新粘贴后锁存全灭；
-  16×16 热粘贴后锁存内容可能任意，使用时必须像 spec 初始化一样先通过写总线
+  8×8 / 16×16 热粘贴后锁存内容可能任意，使用时必须像 spec 初始化一样先通过写总线
   写入要显示的内容/清零，再扫描刷新显示锁存。
 - 写总线是电平透明锁存，`we=1` 期间必须保持 `addr/data` 稳定；硬件没有
   内部写脉冲整形，上一次写的 `we=0` 锁定释放完成前不要改 `addr/data`。
 - 扫描路径是真实红石布线：4×4 官方 1.20.4 实测 `clk` 上升沿到整行灯稳定
-  最坏约 120 tick，验收 spec 每步 200 tick；16×16 经低延迟布局后最坏路径
-  可在 400 tick 内稳定，验收 spec 每步 400 tick，更快的时钟不在保证范围内。
+  最坏约 120 tick，验收 spec 每步 200 tick；8×8 / 16×16 经低延迟分半布局后
+  最坏路径可在 400 tick 内稳定，验收 spec 每步 400 tick，更快的时钟不在保证
+  范围内。
 - 点阵屏已通过独立面板/工具接入 CLI / MCP / Studio（§4.6），不占用 DSL 编辑画布；
   DSL 另行支持 unpacked 数组与动态位索引（见 README 的 DSL 支持表）。
 - MCHPRS 仅用于快速回归，官方 1.20.4 验收才是最终判定。
-- 4×4 已验收产物保持不变；16×16 的 `.schem`/spec/`.litematic` 为本次新增
-  构建产物。
+- 4×4 与 16×16 已验收产物保持不变（§4.4 哈希未变）；8×8 的 `.schem`/spec/
+  `.litematic` 为第 3 项新增构建产物。
 
 ## 6. 下一步
 
-- 把点阵屏参数化到 8×8 等中间尺寸，复用 4 位以内计数器并重新评估布局；
-- 继续压缩 16×16 写路径与消隐链延迟，争取把验收步长进一步压到 200 tick
-  并评估更小/更大的阵列尺寸；
+- 把点阵屏继续参数化到 32×32 等更大尺寸，评估 5 位计数器、预译码与分带布局；
+- 继续压缩 16×16 与 8×8 写路径与消隐链延迟，争取把验收步长进一步压到 200 tick；
 - 设计面向像素阵列的专用阵列布线器与可复用的行/列驱动宏，进一步缩短
   16×16 构建时间（当前 release 约 17 秒）；
 - DSL 已补齐 unpacked 数组与动态位索引，后续可考虑把显存写入映射回源码级接口。

@@ -47,7 +47,7 @@ redforge mcp --dir C:\path\to\your\project
 | `redforge_eval` | 组合逻辑求值，返回每个输出端口的值与二进制位 |
 | `redforge_wave` | 逐拍功能仿真，时钟自动翻转，返回每拍输入/输出 |
 | `redforge_physical` | 真实布局布线；可导出 `.schem`，失败时返回结构化定位 |
-| `redforge_dot_matrix` | 生成 P3 4×4 / 16×16 点阵屏；可导出 `.schem` / `.litematic` / 时序 spec |
+| `redforge_dot_matrix` | 生成 P3 4×4 / 8×8 / 16×16 点阵屏；可导出 `.schem` / `.litematic` / 时序 spec |
 | `redforge_list_examples` | 列出工程 `examples/` 下的 `.rf` |
 | `redforge_read_file` | 读取工程内 `.rf` |
 | `redforge_write_file` | 写入工程内 `.rf`（自动建目录） |
@@ -78,8 +78,9 @@ redforge mcp --dir C:\path\to\your\project
 
 `redforge_dot_matrix` 不依赖 DSL 工程，参数：
 
-- `size`：`4`（4×4，9 个输入位、16 盏灯、200 tick/步）或 `16`（16×16，23 个输入位、
-  256 盏灯、400 tick/步），默认 `4`；
+- `size`：`4`（4×4，9 个输入位、16 盏灯、200 tick/步）、`8`（8×8，14 个输入位、
+  64 盏灯、400 tick/步）或 `16`（16×16，23 个输入位、256 盏灯、400 tick/步），
+  默认 `4`；
 - `save`：是否写出 `.schem` / `.litematic` / harness 时序 spec（`.json`），默认 `false`；
 - `out`：相对工程根目录的输出基名（可省略扩展名），默认
   `redforge-out/dot_matrix_<dim>`；三个产物并排写出；
@@ -88,7 +89,8 @@ redforge mcp --dir C:\path\to\your\project
 返回 `dotMatrix`（`dim` / `rows` / `cols` / `dimensions` / `blocks` / `nets` /
 `inputs` / `lamps` / `ticksPerStep` / `elapsedMs`）、`ports`（每个输入拉杆与
 像素灯的 `key` 与 `x,y,z` 坐标）和 `saved`（未保存时为 `null`，保存后为
-`schematic` / `spec` / `litematic` 三个相对路径）。16×16 在 release 下构建约 18 秒。
+`schematic` / `spec` / `litematic` 三个相对路径）。release 下 8×8 构建约 7 秒、
+16×16 约 18 秒。
 
 失败时返回示例：
 

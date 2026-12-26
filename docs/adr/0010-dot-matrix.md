@@ -1,4 +1,4 @@
-# ADR-0010：P3 点阵屏作为独立显示子系统（4×4 / 16×16）
+# ADR-0010：P3 点阵屏作为独立显示子系统（4×4 / 8×8 / 16×16）
 
 - 状态：已采纳（P3）
 - 日期：2026-12-23（16×16 选通门控毛刺修复、低延迟布局优化、官方验收与 `.litematic` 扩展）
@@ -179,16 +179,33 @@ M5-b 的协商式布线（`route_tree_planned_readonly` /
 CLI 的 `redforge physical -o OUT.litematic` 按扩展名选择格式，点阵屏示例
 同时写出 `.schem`、`.litematic` 与 harness 时序 spec。
 
+### 9. 8×8 扩展（第 3 项）
+
+- 在 `physical::dot_matrix` 增加 `build_8x8()`：端口为 `clk/rst/we` +
+  `addr[2:0]` + `data[7:0]`（14 输入、64 灯），3 位同步二进制计数器 +
+  低两位 2→4 行/写预译码 + 最高位 `disp_en`/`we` 门控；`q10 = q1&q0` 同时
+  作为 `lo3` 与 bit2 进位，共 55 个标准门 + 3 个 DFF、104 条网络。
+- 复用 16×16 的上下/左右分半低延迟布局核心、14 级消隐链与每行中央通道四个
+  局部行选通 NAND，只取 16×16 网格前 4 行/列位置（`z=16..64` / `286..334`，
+  `x=24..72` / `216..264`），确保 4×4 与 16×16 已验收产物逐字节不变。
+- 物理板 `271 × 4 × 341`、34 617 方块、104 条网络，release 构建约 7 秒；
+  每步预算沿用 400 tick，MCHPRS（165 步）与官方 1.20.4（`RF_TICK_RATE=500`
+  约 180.7 秒，base `10000,-60,4000`）均 PASS 2/2。
+- 时序 spec 生成器 `physical::dot_matrix_spec` 的软件模型扩展为 3 位二进制
+  计数、3 位地址与 8×8 图案，清零初始化与 16×16 共用 `clear_frame`；CLI/MCP/
+  Studio/示例入口同步支持 `size=8`，harness 新增 `schems/dot_matrix_8x8.*`
+  与 `specs/dot_matrix_8x8.json`。
+
 ## 后果
 
 - 新增 `crates/core/src/physical/dot_matrix.rs`、示例生成器
   `crates/core/examples/dot_matrix.rs`、harness 时序 spec；
 - `physical.rs` 与 `build.rs` 只增加白名单校验入口、`to_litematic` 与
   `state_conflicts_with_other` 的 `pub(crate)` 可见性，已有 DSL 构建路径不变；
-- 4×4 是已验收 MVP，16×16 复用同一像素瓦片放大；仍不是通用显存编译器，
-  颜色/灰度和通用数组语法留给后续里程碑；
+- 4×4 是已验收 MVP，8×8 与 16×16 复用同一像素瓦片与布局核心放大；仍不是
+  通用显存编译器，颜色/灰度和通用数组语法留给后续里程碑；
 - 扫描延迟是真实布线延迟：4×4 官方 1.20.4 实测最坏约 120 tick，验收 spec
-  用 200 tick/步；16×16 经低延迟布局后 spec 用 400 tick/步，MCHPRS 与官方
-  1.20.4 均 PASS 2/2（见 P3 技术报告）；
+  用 200 tick/步；8×8 / 16×16 经低延迟布局后 spec 用 400 tick/步，MCHPRS 与
+  官方 1.20.4 均 PASS 2/2（见 P3 技术报告）；
 - 布线仍是通用 A* 协商式：16×16 单次构建约 17 秒，全量构建单测默认
   `#[ignore]`，发布/测试时用 release 构建产物。

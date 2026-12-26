@@ -15,10 +15,11 @@
 > **16/16**；151 门七段译码器 **16/16**（687×4×146、3.9 万方块，见 §7.1）；
 > 3 位加法器 **64/64**、4 位加法器 **256/256**；8 位加法器 **64/64**
 > （177×4×211、35 983 方块，默认 `auto` 的协商式布线兜底，见 §7.2）。
-> P3 4×4 / 16×16 单色点阵屏（独立帧缓冲 + 扫描显示控制器）在 MCHPRS 与官方
+> P3 4×4 / 8×8 / 16×16 单色点阵屏（独立帧缓冲 + 扫描显示控制器）在 MCHPRS 与官方
 > 1.20.4 均 **2/2** 通过：4×4 为 143×4×167、10 781 方块、200 tick/步；
-> 16×16 采用低延迟分半布局与显示消隐链，334×4×405、71 624 方块、
-> 166 条网络、400 tick/步（详见 [P3 技术报告](docs/technical-report-p3.md)）。
+> 8×8 为 271×4×341、34 617 方块、104 条网络、400 tick/步；16×16 采用低延迟
+> 分半布局与显示消隐链，334×4×405、71 624 方块、166 条网络、400 tick/步
+> （详见 [P3 技术报告](docs/technical-report-p3.md)）。
 >
 > 边界：异步复位 + 自反馈的复位轨在贪心 A* 下可能布出短路，2 位计数器在现有线性
 > 布局下布不通。这些是真实布线边界，已写入技术报告。
@@ -263,9 +264,9 @@ cargo run -p redforge-cli -- gui
 - **积木编辑器**：点「积木」打开画布，添加输入/输出/AND/OR/XOR/NOT，拖拽移动、
   点端口连线，一键生成 `examples/blocks_top.rf`；积木布局存在浏览器本地。
 - **物理端口**：物理构建后列出每个输入拉杆 / 输出红石灯的坐标，方便在游戏里接线。
-- **点阵屏面板**：顶部「点阵屏」按钮配合尺寸下拉（4×4 / 16×16）独立生成 P3 帧缓冲
-  扫描屏，不依赖当前 DSL；构建后预览按 Y 层查看结构、端口面板列出拉杆与红石灯坐标，
-  并把 `.schem` / `.litematic` / 时序 spec 写到 `redforge-out/dot_matrix_<dim>.*`。
+- **点阵屏面板**：顶部「点阵屏」按钮配合尺寸下拉（4×4 / 8×8 / 16×16）独立生成 P3
+  帧缓冲扫描屏，不依赖当前 DSL；构建后预览按 Y 层查看结构、端口面板列出拉杆与红石灯
+  坐标，并把 `.schem` / `.litematic` / 时序 spec 写到 `redforge-out/dot_matrix_<dim>.*`。
   Studio 通过 `POST /api/dot_matrix`（`{size, save, out?, origin?}`）调用与 CLI/MCP
   相同的构建与 spec 生成代码。
 - **实体七段套件**：`seg[6:0]` 的小设计（包括 `seven_seg_kit.rf`）会自动把 7 盏灯
@@ -277,8 +278,8 @@ cargo run -p redforge-cli -- gui
 - Ctrl+S 保存当前文件；「另存为」可把当前内容写到工程内的任意相对路径。
 - 工程根目录由 `redforge gui --dir DIR` 指定，默认是当前目录。
 
-已知限制：失败定位与重跑尚未做成独立面板；16×16 点阵屏构建约 18 秒（release），
-复杂设计的物理构建可能需要数秒到数分钟。
+已知限制：失败定位与重跑尚未做成独立面板；8×8 点阵屏构建约 7 秒、16×16 约 18 秒
+（release），复杂设计的物理构建可能需要数秒到数分钟。
 
 细节见 [M5-a 技术报告](docs/technical-report-m5a.md) 与
 [ADR-0007](docs/adr/0007-local-web-studio.md)。
@@ -360,15 +361,16 @@ node vanilla\run_vanilla_spec.js specs/auto_seven_seg.json --base 5000,80,3000
 原版语义处理中继器锁定与强充能，所以能在跑真机之前就复现「布通但值错」。
 `SIM_LOCK=0` / `SIM_STRONG=0` 可以关掉对应语义做对照。
 
-### P3 点阵屏：4×4 / 16×16 帧缓冲 + 扫描控制器
+### P3 点阵屏：4×4 / 8×8 / 16×16 帧缓冲 + 扫描控制器
 
 P3 是独立显示子系统，主电路只通过写总线改显存，扫描刷新由模块内部完成。
-两种尺寸共用同一套中继器锁存像素瓦片和协商式布线，外部接口都是
+三种尺寸共用同一套中继器锁存像素瓦片和协商式布线，外部接口都是
 `clk`、`rst`、`we`、`addr[...]`、`data[...]` 加整屏红石灯：
 
 | 尺寸 | 输入 | 灯 | 显存/显示锁存 | 扫描计数器 | 网络 |
 | --- | --- | --- | --- | --- | --- |
 | 4×4 | 9 | 16 | 4 行 × 4 位 | 2 位 Johnson（`00→01→11→10`） | 35 |
+| 8×8 | 14 | 64 | 8 行 × 8 位 | 3 位同步二进制 + 低两位 2→4 行/写译码 + 最高位门控 | 104 |
 | 16×16 | 23 | 256 | 16 行 × 16 位 | 4 位同步二进制 + 两级 2→4 行/写译码 | 166 |
 
 `rst=1` 的 `clk` 上升沿同步清零扫描计数器到 `row0`。写总线时序为：`we=0` 时
@@ -393,13 +395,22 @@ P3 是独立显示子系统，主电路只通过写总线改显存，扫描刷�
 16 个数据拉杆移到各列正上方，控制/地址拉杆放在中央空隙。物理板实测
 `334 × 4 × 405`、71 624 方块、166 条网络，release 构建约 17 秒；旧布局需
 800 tick/步，新布局在 400 tick/步下 MCHPRS 与官方 1.20.4 均 PASS 2/2（301 步）。
-`rst` 仅清扫描计数器；16×16 spec 每个用例先用写总线清空 16 行并扫描一整圈
-刷新显示锁存，避免热粘贴后的任意锁存初值影响验收。
+`rst` 仅清扫描计数器；8×8 与 16×16 的 spec 每个用例先用写总线清零所有行并扫描
+一整圈刷新显示锁存，避免热粘贴后的任意锁存初值影响验收。
+
+8×8 复用 16×16 的低延迟分半布局核心：只取 16×16 的上半前 4 行、下半前 4 行与
+左右各前 4 列，像素瓦片仍落在已验证的 16×16 网格子集上；控制器用 3 个 DFF +
+55 个标准门，3 位同步二进制计数器由低两位 2→4 预译码（`lo0..lo2/q10`）和最高位
+经 `disp_en` 门控出的 `hi0_g` / `hi1_g` 产生 8 路行选通，写地址用低两位 2→4
+预译码与最高位 `we` 门控产生 `we_hi0/1`，每行中央通道仍有显示左/右与写入左/右
+四个局部 NAND；二进制计数器多位翻转仍由同一套 14 级反相链消隐防护。物理板实测
+`271 × 4 × 341`、34 617 方块、104 条网络，release 构建约 7 秒，在 400 tick/步下
+MCHPRS 与官方 1.20.4 均 PASS 2/2（165 步：95 + 70）。
 
 官方 1.20.4 可用可选环境变量 `RF_TICK_RATE` 临时加速 `/tick rate` 并精确等待
-相同的游戏 tick 数（不设置时保持 20 TPS 原行为）。最终验收：4×4 与 16×16
-在 MCHPRS 和官方 1.20.4 均 PASS 2/2（16×16 为 301 步、每步 400 tick；官方
-`RF_TICK_RATE=500` 下约 285 秒）。
+相同的游戏 tick 数（不设置时保持 20 TPS 原行为）。最终验收：4×4、8×8 与 16×16
+在 MCHPRS 和官方 1.20.4 均 PASS 2/2（8×8 为 165 步、16×16 为 301 步，每步
+400 tick；官方 `RF_TICK_RATE=500` 下 8×8 约 181 秒、16×16 约 285 秒）。
 
 `DotMatrix`、`redforge dot_matrix`、MCP 工具 `redforge_dot_matrix` 与 Studio 点阵屏
 面板共用同一份布局构建与时序 spec 生成代码（`physical::dot_matrix` 与
@@ -410,12 +421,13 @@ OUT.litematic` 复用同一套 NBT 导出代码。正式入口：
 ```powershell
 # CLI：按输出基名写出 BASE.schem / BASE.json / BASE.litematic
 redforge dot_matrix --size 4  -o .\redforge-out\dot_matrix_4x4
+redforge dot_matrix --size 8  -o .\redforge-out\dot_matrix_8x8
 redforge dot_matrix --size 16 -o .\redforge-out\dot_matrix_16x16 --origin 1612,80,2500
 
-# MCP：size=4|16，save=true 时在工程目录内写出三个产物；返回统计与端口坐标
-# {"name":"redforge_dot_matrix","arguments":{"size":16,"save":true,"out":"redforge-out/dot_matrix_16x16"}}
+# MCP：size=4|8|16，save=true 时在工程目录内写出三个产物；返回统计与端口坐标
+# {"name":"redforge_dot_matrix","arguments":{"size":8,"save":true,"out":"redforge-out/dot_matrix_8x8"}}
 
-# Studio：顶部「点阵屏」+ 尺寸下拉，等价于 POST /api/dot_matrix {"size":16,"save":true}
+# Studio：顶部「点阵屏」+ 尺寸下拉，等价于 POST /api/dot_matrix {"size":8,"save":true}
 ```
 
 > `-o` 是输出基名：`.schem` / `.json` / `.litematic` 会并排写到同一目录。名字只由
@@ -423,11 +435,15 @@ redforge dot_matrix --size 16 -o .\redforge-out\dot_matrix_16x16 --origin 1612,8
 > 已验收的 `specs/dot_matrix_*.json` 时，请用下方示例按原路径分别写出。
 
 ```powershell
-# 生成 4×4 或 16×16 的板子、litematic 与时序 spec
+# 生成 4×4 / 8×8 / 16×16 的板子、litematic 与时序 spec
 cargo run --release -p redforge-core --example dot_matrix -- --size 4 -- `
   ..\redstone-harness\schems\dot_matrix_4x4.schem `
   ..\redstone-harness\specs\dot_matrix_4x4.json `
   ..\redstone-harness\schems\dot_matrix_4x4.litematic
+cargo run --release -p redforge-core --example dot_matrix -- --size 8 -- `
+  ..\redstone-harness\schems\dot_matrix_8x8.schem `
+  ..\redstone-harness\specs\dot_matrix_8x8.json `
+  ..\redstone-harness\schems\dot_matrix_8x8.litematic
 cargo run --release -p redforge-core --example dot_matrix -- --size 16 -- `
   ..\redstone-harness\schems\dot_matrix_16x16.schem `
   ..\redstone-harness\specs\dot_matrix_16x16.json `
@@ -437,11 +453,13 @@ cargo run --release -p redforge-core --example dot_matrix -- --size 16 -- `
 cd ..\redstone-harness
 $env:RF_ORIGIN = "612,80,612"
 node run_spec.js specs\dot_matrix_4x4.json
+node run_spec.js specs\dot_matrix_8x8.json
 node run_spec.js specs\dot_matrix_16x16.json
 
 # 官方 1.20.4 最终裁决
 node vanilla\run_vanilla_spec.js specs\dot_matrix_4x4.json --base 8000,80,3000
 $env:RF_TICK_RATE = "500"  # 可选加速：仍推进相同的 400 game tick/步
+node vanilla\run_vanilla_spec.js specs\dot_matrix_8x8.json --base 10000,-60,4000
 node vanilla\run_vanilla_spec.js specs\dot_matrix_16x16.json --base 9000,-60,4000
 ```
 
@@ -593,7 +611,7 @@ redforge lsp --dir C:\path\to\project
 | `cell` 模块实例化（多文件层次） | ✅（M5-b，递归展开） |
 | 多文件工程与文件级诊断 | ✅（M5-b） |
 | Studio 工程树 / 积木编辑器 / 波形 / 构建失败定位 | ✅（M5-b） |
-| Studio 点阵屏面板（P3 4×4 / 16×16） | ✅（生成、导出与按层预览） |
+| Studio 点阵屏面板（P3 4×4 / 8×8 / 16×16） | ✅（生成、导出与按层预览） |
 | P3 点阵屏 CLI / MCP 入口（`redforge dot_matrix` / `redforge_dot_matrix`） | ✅ |
 | MCP Server（stdio）与 AI 工具集 | ✅（M6） |
 | LSP 实时诊断 + 补全 + 跳转/引用/重命名/格式化 | ✅（M1-d，基于已打开文件的词法索引） |
@@ -671,6 +689,9 @@ node vanilla\features.js
       14 级反相链 `disp_en` 消隐修复计数器译码毛刺，低延迟分半布局 +
       局部行译码，MCHPRS 与官方 1.20.4 均 2/2（334×4×405、71 624 方块、
       166 条网络，每步 400 tick）
+- [x] P3 点阵屏（8×8 扩展）：3 位同步二进制扫描 + 低两位 2→4 预译码 +
+      最高位 `disp_en` 门控，复用 16×16 分半布局核心与消隐链，MCHPRS 与
+      官方 1.20.4 均 2/2（271×4×341、34 617 方块、104 条网络，每步 400 tick）
 
 ## 设计文档
 

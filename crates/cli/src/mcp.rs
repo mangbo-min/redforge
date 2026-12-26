@@ -239,11 +239,11 @@ fn tool_defs() -> Value {
         },
         {
             "name": "redforge_dot_matrix",
-            "description": "生成 P3 点阵屏（4×4 或 16×16 帧缓冲 + 扫描显示控制器），返回尺寸、方块数、网络数与端口坐标；save=true 时写出 .schem / .litematic / harness 时序 spec。",
+            "description": "生成 P3 点阵屏（4×4、8×8 或 16×16 帧缓冲 + 扫描显示控制器），返回尺寸、方块数、网络数与端口坐标；save=true 时写出 .schem / .litematic / harness 时序 spec。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "size": { "type": "integer", "enum": [4, 16], "description": "点阵屏边长：4 或 16，默认 4" },
+                    "size": { "type": "integer", "enum": [4, 8, 16], "description": "点阵屏边长：4、8 或 16，默认 4" },
                     "save": { "type": "boolean", "description": "是否写出 .schem / .litematic / .json，默认 false" },
                     "out": { "type": "string", "description": "相对工程根目录的输出基名（可省略扩展名），默认 redforge-out/dot_matrix_<dim>" },
                     "origin": { "type": "string", "description": "时序 spec 的粘贴原点 x,y,z；默认取 RF_SPEC_ORIGIN 或 1612,80,2500" }

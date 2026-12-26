@@ -1,11 +1,11 @@
 //! P3 点阵屏的共享 CLI / MCP / Studio 入口。
 //!
-//! 把 4×4 / 16×16 点阵屏的构建、产物导出（`.schem` / `.litematic` /
+//! 把 4×4 / 8×8 / 16×16 点阵屏的构建、产物导出（`.schem` / `.litematic` /
 //! 时序 spec）和端口坐标整理成一套实现，供 `redforge dot_matrix`、
 //! `redforge_dot_matrix` MCP 工具与 Studio 的 `/api/dot_matrix` 复用。
 //!
 //! English: shared CLI, MCP, and Studio entry points for the P3 dot matrix.
-//! One implementation builds the 4×4 / 16×16 board, exports `.schem`,
+//! One implementation builds the 4×4 / 8×8 / 16×16 board, exports `.schem`,
 //! `.litematic`, and the timing spec, and reports lever/lamp coordinates.
 
 use std::fs;
@@ -15,17 +15,18 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
-use redforge_core::physical::dot_matrix::{build_16x16, build_4x4, DotMatrix};
+use redforge_core::physical::dot_matrix::{build_16x16, build_4x4, build_8x8, DotMatrix};
 pub use redforge_core::physical::dot_matrix_spec::resolve_origin;
 use redforge_core::physical::dot_matrix_spec::{build_spec_with_origin, ticks_for};
 use redforge_core::ExportOptions;
 
-/// 把 `4` / `4x4` / `16` / `16x16` 解析成边长。
+/// 把 `4` / `4x4` / `8` / `8x8` / `16` / `16x16` 解析成边长。
 pub fn size_from_str(raw: &str) -> Result<usize, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "4" | "4x4" | "4×4" => Ok(4),
+        "8" | "8x8" | "8×8" => Ok(8),
         "16" | "16x16" | "16×16" => Ok(16),
-        other => Err(format!("点阵屏尺寸只支持 4 或 16，收到 `{other}`")),
+        other => Err(format!("点阵屏尺寸只支持 4、8 或 16，收到 `{other}`")),
     }
 }
 
@@ -35,15 +36,15 @@ pub fn size_from_value(value: Option<&Value>) -> Result<usize, String> {
         None | Some(Value::Null) => Ok(4),
         Some(Value::Number(number)) => size_from_str(&number.to_string()),
         Some(Value::String(text)) => size_from_str(text),
-        Some(other) => Err(format!("点阵屏尺寸只支持 4 或 16，收到 `{other}`")),
+        Some(other) => Err(format!("点阵屏尺寸只支持 4、8 或 16，收到 `{other}`")),
     }
 }
 
 pub fn dim_label(size: usize) -> &'static str {
-    if size == 4 {
-        "4x4"
-    } else {
-        "16x16"
+    match size {
+        4 => "4x4",
+        8 => "8x8",
+        _ => "16x16",
     }
 }
 
@@ -51,8 +52,9 @@ pub fn dim_label(size: usize) -> &'static str {
 pub fn build(size: usize) -> Result<DotMatrix, String> {
     match size {
         4 => build_4x4().map_err(|e| format!("4x4 点阵屏构建失败: {e}")),
+        8 => build_8x8().map_err(|e| format!("8x8 点阵屏构建失败: {e}")),
         16 => build_16x16().map_err(|e| format!("16x16 点阵屏构建失败: {e}")),
-        other => Err(format!("点阵屏尺寸只支持 4 或 16，收到 {other}")),
+        other => Err(format!("点阵屏尺寸只支持 4、8 或 16，收到 {other}")),
     }
 }
 
@@ -238,12 +240,12 @@ pub fn default_base_name(size: usize) -> String {
 }
 
 pub fn usage() -> String {
-    "redforge dot_matrix —— 生成 P3 点阵屏（4×4 或 16×16）及其验收产物\n\
+    "redforge dot_matrix —— 生成 P3 点阵屏（4×4、8×8 或 16×16）及其验收产物\n\
      \n\
      用法:\n\
-     \x20 redforge dot_matrix [--size 4|16] [-o BASE] [--origin x,y,z]\n\
+     \x20 redforge dot_matrix [--size 4|8|16] [-o BASE] [--origin x,y,z]\n\
      \n\
-     \x20 --size N       4 或 16（默认 4）\n\
+     \x20 --size N       4、8 或 16（默认 4）\n\
      \x20 -o, --out BASE 输出基名（默认 dot_matrix_<N>x<N>）；生成 BASE.schem / BASE.json / BASE.litematic\n\
      \x20 --origin x,y,z 时序 spec 的粘贴原点（默认取 RF_SPEC_ORIGIN 或 1612,80,2500）"
         .to_string()
@@ -266,7 +268,7 @@ fn parse_cli(args: &[String]) -> Result<Option<CliArgs>, String> {
             "-h" | "--help" => return Ok(None),
             "--size" => {
                 i += 1;
-                let value = args.get(i).ok_or("--size 需要一个值（4 或 16）")?;
+                let value = args.get(i).ok_or("--size 需要一个值（4、8 或 16）")?;
                 size = size_from_str(value)?;
             }
             "--out" | "-o" => {
@@ -377,11 +379,14 @@ mod tests {
     fn size_parsing_accepts_only_supported_boards() {
         assert_eq!(size_from_str("4"), Ok(4));
         assert_eq!(size_from_str("4x4"), Ok(4));
+        assert_eq!(size_from_str("8"), Ok(8));
+        assert_eq!(size_from_str("8X8"), Ok(8));
         assert_eq!(size_from_str("16"), Ok(16));
         assert_eq!(size_from_str("16X16"), Ok(16));
+        assert_eq!(size_from_value(Some(&json!(8))), Ok(8));
         assert_eq!(size_from_value(Some(&json!(16))), Ok(16));
         assert_eq!(size_from_value(None), Ok(4));
-        assert!(size_from_str("8").is_err());
+        assert!(size_from_str("32").is_err());
         assert!(size_from_value(Some(&json!(32))).is_err());
     }
 

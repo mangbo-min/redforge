@@ -63,17 +63,18 @@ pub fn resolve_origin(raw: Option<&str>) -> Result<[i64; 3], String> {
 /// 每步推进的 tick 数。
 ///
 /// 4×4 的官方 1.20.4 实测从 `clk` 上升沿到灯稳定最坏约 120 tick，200 tick
-/// 留出余量。16×16 采用上下/左右分半的低延迟布局、中央通道局部行译码门和
-/// 分布在中央带的数据/控制拉杆后，最坏路径（含 14 级消隐链）可在 400 tick
-/// 内稳定刷新；MCHPRS 与官方 1.20.4 均按 400 tick/步验收通过。官方验收用
-/// `/tick rate` 加速执行同样的游戏 tick（可选环境变量 `RF_TICK_RATE`），
-/// 不改变时序语义。
+/// 留出余量。8×8 与 16×16 采用上下/左右分半的低延迟布局、中央通道局部行
+/// 译码门和分布在中央带的数据/控制拉杆：16×16 最坏路径（含 14 级消隐链）
+/// 可在 400 tick 内稳定刷新；8×8 复用同一布局核心且行列更少、走线不更远，
+/// 同样按 400 tick/步验收。官方验收用 `/tick rate` 加速执行同样的游戏 tick
+/// （可选环境变量 `RF_TICK_RATE`），不改变时序语义。
 ///
 /// Ticks advanced per step. The 4×4 board measured ~120 ticks worst case on
-/// official 1.20.4, so it uses 200 ticks of margin. The 16×16 board's split
-/// top/bottom × left/right floorplan, central-corridor local row decoders,
-/// and centrally distributed data/control levers bring the worst path
-/// (including the 14-stage blanking chain) within 400 ticks; both MCHPRS and
+/// official 1.20.4, so it uses 200 ticks of margin. The 8×8 and 16×16 boards
+/// use the split top/bottom × left/right floorplan with local row decoders in
+/// the central corridor, bringing the worst path (including the 14-stage
+/// blanking chain) within 400 ticks; the 8×8 reuses the same layout core with
+/// fewer rows and columns, so it also uses 400 ticks per step. Both MCHPRS and
 /// official 1.20.4 pass at 400 ticks per step.
 pub fn ticks_for(rows: usize) -> u32 {
     match rows {
@@ -88,7 +89,8 @@ pub fn ticks_for(rows: usize) -> u32 {
 /// 并刷新新选中行的显示锁存；`we=1` 时按 `addr` 写入显存行，若该行正好被扫描
 /// 选中则显示锁存透明跟随。其余行的显示锁存保持旧值。
 ///
-/// 4×4 用 2 位 Johnson 计数器（00→01→11→10）；16×16 用 4 位二进制计数器。
+/// 4×4 用 2 位 Johnson 计数器（00→01→11→10）；8×8 用 3 位二进制计数器；
+/// 16×16 用 4 位二进制计数器。
 /// Software model mirroring the hardware. It is evaluated once inputs have
 /// settled: on a rising clock edge the scan counter advances and the newly
 /// selected row latch refreshes; while `we=1` the addressed row is written
@@ -113,7 +115,13 @@ impl Model {
         Self {
             rows,
             cols,
-            addr_bits: if rows == 16 { 4 } else { 2 },
+            addr_bits: if rows == 16 {
+                4
+            } else if rows == 8 {
+                3
+            } else {
+                2
+            },
             q: [false; 4],
             clk: false,
             rst: false,
@@ -136,7 +144,7 @@ impl Model {
                 (true, false) => 3,
             }
         } else {
-            self.q
+            self.q[..self.addr_bits]
                 .iter()
                 .enumerate()
                 .fold(0usize, |acc, (bit, &value)| {
@@ -273,15 +281,15 @@ impl Case {
         }));
     }
 
-    /// 16×16 上电/热粘贴时显存和显示锁存的内容不可保证：先通过写总线把
-    /// 16 行显存全部清零，再扫描完整一圈刷新所有显示锁存，最后一步检查全灭。
+    /// 8×8 / 16×16 上电/热粘贴时显存和显示锁存的内容不可保证：先通过写总线把
+    /// 所有行显存清零，再扫描完整一圈刷新所有显示锁存，最后一步检查全灭。
     /// 4×4 已验收 spec 不调用此流程，保持产物逐字节不变。
     ///
-    /// 16×16 memory and display latches may hold arbitrary values after a hot
-    /// paste: clear all 16 memory rows through the write bus, scan a full ring
-    /// so every display latch refreshes to zero, then check all lamps off. The
-    /// accepted 4×4 spec does not call this, keeping its artifact byte-identical.
-    fn clear_frame_16x16(&mut self, ticks: u32) {
+    /// The 8×8 and 16×16 frame and display latches may hold arbitrary values
+    /// after a hot paste: clear every memory row through the write bus, scan a
+    /// full ring so every display latch refreshes to zero, then check all lamps
+    /// off. The accepted 4×4 spec does not call this, keeping it byte-identical.
+    fn clear_frame(&mut self, ticks: u32) {
         self.step_unchecked(&[("rst[0]", true)], ticks);
         self.step_unchecked(&[("clk[0]", true)], ticks);
         self.step_unchecked(&[("clk[0]", false)], ticks);
@@ -396,8 +404,8 @@ pub fn build_spec_with_origin(matrix: &DotMatrix, schem_path: &Path, origin: [i6
         rows,
         cols,
     );
-    if rows == 16 {
-        c1.clear_frame_16x16(ticks);
+    if rows >= 8 {
+        c1.clear_frame(ticks);
     }
     c1.reset(ticks);
     for (row, pattern) in patterns.iter().enumerate() {
@@ -428,8 +436,8 @@ pub fn build_spec_with_origin(matrix: &DotMatrix, schem_path: &Path, origin: [i6
         rows,
         cols,
     );
-    if rows == 16 {
-        c2.clear_frame_16x16(ticks);
+    if rows >= 8 {
+        c2.clear_frame(ticks);
     }
     c2.reset(ticks);
     // we=0 时把 addr=row2、data=全 1 放上总线，不应写入任何行。
@@ -438,7 +446,12 @@ pub fn build_spec_with_origin(matrix: &DotMatrix, schem_path: &Path, origin: [i6
         ("addr[0]".to_string(), false),
         ("addr[1]".to_string(), true),
     ];
-    for bit in 2..if rows == 16 { 4 } else { 2 } {
+    let addr_bits = match rows {
+        16 => 4,
+        8 => 3,
+        _ => 2,
+    };
+    for bit in 2..addr_bits {
         idle_bus.push((format!("addr[{bit}]"), false));
     }
     for col in 0..cols {

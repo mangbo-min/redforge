@@ -1,8 +1,8 @@
-//! 生成 P3 点阵屏（4×4 或 16×16）的 `.schem`、`.litematic` 与 harness 时序 spec。
+//! 生成 P3 点阵屏（4×4 / 8×8 / 16×16）的 `.schem`、`.litematic` 与 harness 时序 spec。
 //!
 //! ```text
 //! cargo run -p redforge-core --example dot_matrix -- \
-//!   [--size 4|16] out/dot_matrix_16x16.schem out/dot_matrix_16x16.json [out/dot_matrix_16x16.litematic]
+//!   [--size 4|8|16] out/dot_matrix_16x16.schem out/dot_matrix_16x16.json [out/dot_matrix_16x16.litematic]
 //! ```
 //!
 //! 路径参数可省略：默认按尺寸写到当前目录的 `dot_matrix_<N>x<N>.schem` /
@@ -12,9 +12,9 @@
 //! 份构建和 spec 生成代码。
 //!
 //! English: generates the Sponge `.schem`, Litematica `.litematic`, and the
-//! harness timing spec for the 4×4 or 16×16 P3 display. Lever/lamp positions
-//! come from the real board geometry, and expected outputs come from a
-//! bit-accurate software model of the frame buffer, scan counter, and display
+//! harness timing spec for the 4×4, 8×8, or 16×16 P3 display. Lever/lamp
+//! positions come from the real board geometry, and expected outputs come from
+//! a bit-accurate software model of the frame buffer, scan counter, and display
 //! latches. The shared implementation also backs `redforge dot_matrix`, MCP,
 //! and Studio.
 
@@ -22,13 +22,30 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use redforge_core::physical::dot_matrix::{build_16x16, build_4x4};
+use redforge_core::physical::dot_matrix::{build_16x16, build_4x4, build_8x8, DotMatrix};
 use redforge_core::physical::dot_matrix_spec::build_spec;
 use redforge_core::ExportOptions;
 
 fn fail(message: impl std::fmt::Display) -> ! {
     eprintln!("error: {message}");
     std::process::exit(1)
+}
+
+fn parse_size(raw: &str) -> usize {
+    match raw.trim().to_ascii_lowercase().replace('×', "x").as_str() {
+        "4" | "4x4" => 4,
+        "8" | "8x8" => 8,
+        "16" | "16x16" => 16,
+        other => fail(format!("--size 需要 4、8 或 16，收到 {other:?}")),
+    }
+}
+
+fn dim_label(size: usize) -> &'static str {
+    match size {
+        4 => "4x4",
+        8 => "8x8",
+        _ => "16x16",
+    }
 }
 
 struct Args {
@@ -47,14 +64,10 @@ fn parse_args() -> Args {
         let arg = &raw[i];
         if arg == "--size" {
             i += 1;
-            let value = raw.get(i).unwrap_or_else(|| fail("--size 需要 4 或 16"));
-            size = value
-                .parse()
-                .unwrap_or_else(|_| fail(format!("--size 需要 4 或 16，收到 {value:?}")));
+            let value = raw.get(i).unwrap_or_else(|| fail("--size 需要 4、8 或 16"));
+            size = parse_size(value);
         } else if let Some(value) = arg.strip_prefix("--size=") {
-            size = value
-                .parse()
-                .unwrap_or_else(|_| fail(format!("--size 需要 4 或 16，收到 {value:?}")));
+            size = parse_size(value);
         } else if arg == "--" {
             // 允许 `cargo run -- ... -- <paths>` 的可选分隔符；直接运行二进制时也可省略。
             // Accept the optional separator used by `cargo run -- ... -- <paths>`.
@@ -63,10 +76,7 @@ fn parse_args() -> Args {
         }
         i += 1;
     }
-    if size != 4 && size != 16 {
-        fail(format!("暂只支持 --size 4 或 16，收到 {size}"));
-    }
-    let dim = if size == 4 { "4x4" } else { "16x16" };
+    let dim = dim_label(size);
     let schem = positional
         .first()
         .cloned()
@@ -93,15 +103,15 @@ fn parse_args() -> Args {
 
 fn main() {
     let args = parse_args();
-    let matrix = if args.size == 4 {
-        build_4x4()
-    } else {
-        build_16x16()
-    }
-    .unwrap_or_else(|e| fail(format!("点阵屏构建失败: {e}")));
+    let matrix: Result<DotMatrix, _> = match args.size {
+        4 => build_4x4(),
+        8 => build_8x8(),
+        _ => build_16x16(),
+    };
+    let matrix = matrix.unwrap_or_else(|e| fail(format!("点阵屏构建失败: {e}")));
     let size = matrix.grid.size();
     let blocks = matrix.grid.blocks().count();
-    let dim = if args.size == 4 { "4x4" } else { "16x16" };
+    let dim = dim_label(args.size);
     println!(
         "{dim} 点阵屏：{} 个网络，{} 个端口位，{} 个像素",
         matrix.nets,
