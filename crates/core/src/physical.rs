@@ -27,6 +27,7 @@ pub mod adder;
 pub mod build;
 pub mod cells;
 pub mod dot_matrix;
+pub mod dot_matrix_spec;
 pub mod route;
 pub mod sim;
 

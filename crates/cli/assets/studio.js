@@ -7,6 +7,8 @@ const els = {
   compile: $('btn-compile'),
   physical: $('btn-physical'),
   physicalLayout: $('physical-layout'),
+  dotMatrixBtn: $('btn-dotmatrix'),
+  dotMatrixSize: $('dotmatrix-size'),
   buildFailure: $('build-failure'),
   failureKind: $('failure-kind'),
   failureMessage: $('failure-message'),
@@ -215,6 +217,7 @@ function setBusy(busy, text) {
   state.busy = busy
   els.compile.disabled = busy
   els.physical.disabled = busy
+  if (els.dotMatrixBtn) els.dotMatrixBtn.disabled = busy
   els.save.disabled = busy
   if (els.saveAs) els.saveAs.disabled = busy
   if (els.refresh) els.refresh.disabled = busy
@@ -630,6 +633,68 @@ async function physical() {
   }
 }
 
+function renderDotMatrixStats(info, saved) {
+  if (!info) return
+  const rows = [
+    ['类型', 'P3 点阵屏（帧缓冲 + 扫描显示控制器）'],
+    ['阵列', `${info.rows} × ${info.cols}（${escapeHtml(info.dim)}）`],
+    ['物理尺寸', `${info.dimensions[0]} × ${info.dimensions[1]} × ${info.dimensions[2]}`],
+    ['方块总数', String(info.blocks)],
+    ['网络数', String(info.nets)],
+    ['输入端口', `${info.inputs} 个拉杆位`],
+    ['红石灯', `${info.lamps} 盏`],
+    ['每步 tick', String(info.ticksPerStep)],
+    ['构建用时', `${info.elapsedMs} ms`],
+  ]
+  if (saved) {
+    rows.push(['导出 .schem', `<code>${escapeHtml(saved.schematic)}</code>`])
+    rows.push(['导出 .litematic', `<code>${escapeHtml(saved.litematic)}</code>`])
+    rows.push(['导出 spec', `<code>${escapeHtml(saved.spec)}</code>`])
+  }
+  els.stats.innerHTML = rows
+    .map(([key, value]) => `<dt>${key}</dt><dd>${value}</dd>`)
+    .join('')
+  els.moduleLabel.textContent = `点阵屏 ${info.dim} · ${info.blocks} 方块`
+}
+
+async function dotMatrix() {
+  if (state.busy) return
+  clearBuildFailure()
+  const size = Number(els.dotMatrixSize ? els.dotMatrixSize.value : 4) || 4
+  setBusy(true, `点阵屏 ${size}×${size} 构建中…`)
+  try {
+    const result = await api('/api/dot_matrix', { size, save: true })
+    if (!result.ok) {
+      setStatus('err', '点阵屏构建失败')
+      renderDiagnostics([{
+        level: 'error',
+        code: 'DOT_MATRIX',
+        message: result.error || '点阵屏构建失败',
+      }])
+      switchTab('diag')
+      toast(result.error || '点阵屏构建失败')
+      return
+    }
+    renderDiagnostics([])
+    renderDotMatrixStats(result.dotMatrix, result.saved)
+    renderPortMap(result.ports)
+    switchTab('preview')
+    setupPreview(result)
+    const elapsed = result.dotMatrix.elapsedMs ?? 0
+    setStatus('ok', `点阵屏完成 · ${result.dotMatrix.dim} · ${elapsed} ms`)
+    if (result.saved) {
+      toast(`已导出 ${result.saved.schematic}、${result.saved.litematic} 与 ${result.saved.spec}`)
+    } else if (result.saveError) {
+      toast(result.saveError)
+    }
+  } catch (error) {
+    setStatus('err', '请求失败')
+    toast(error.message)
+  } finally {
+    setBusy(false)
+  }
+}
+
 async function save(asPath = false) {
   if (state.busy) return
   syncEditorToFile()
@@ -966,7 +1031,8 @@ function renderPortMap(ports) {
     }
     for (const port of list) {
       const kind = port.kind === 'lamp' ? '红石灯' : '拉杆'
-      html += `<li><code>${escapeHtml(port.name)}[${port.bit}]</code>` +
+      const key = port.key || `${port.name}[${port.bit}]`
+      html += `<li><code>${escapeHtml(key)}</code>` +
         `<span class="port-kind">${kind}</span>` +
         `<span class="port-pos">(${port.x}, ${port.y}, ${port.z})</span></li>`
     }
@@ -1060,7 +1126,10 @@ function initLearn() {
 
 function setupPreview(result) {
   state.layers = Array.isArray(result.layers) ? result.layers : []
-  state.size = (result.physical && result.physical.size) || [0, 0, 0]
+  state.size =
+    (result.physical && result.physical.size) ||
+    (result.dotMatrix && result.dotMatrix.dimensions) ||
+    [0, 0, 0]
   const maxLayer = Math.max(0, (state.size[1] || 1) - 1)
   els.layer.max = String(maxLayer)
   let best = 0
@@ -1936,6 +2005,7 @@ function bind() {
 
   els.compile.addEventListener('click', compile)
   els.physical.addEventListener('click', physical)
+  if (els.dotMatrixBtn) els.dotMatrixBtn.addEventListener('click', dotMatrix)
   els.retryPhysical.addEventListener('click', physical)
   els.save.addEventListener('click', () => save(false))
   els.saveAs.addEventListener('click', () => save(true))

@@ -126,6 +126,7 @@ fn call_tool(root: &Path, params: &Value) -> Value {
         "redforge_eval" => tool_eval(&args),
         "redforge_wave" => tool_wave(&args),
         "redforge_physical" => tool_physical(root, &args),
+        "redforge_dot_matrix" => tool_dot_matrix(root, &args),
         "redforge_list_examples" => tool_list_examples(root),
         "redforge_read_file" => tool_read_file(root, &args),
         "redforge_write_file" => tool_write_file(root, &args),
@@ -235,6 +236,19 @@ fn tool_defs() -> Value {
             "name": "redforge_physical",
             "description": "真实红石布局布线。返回尺寸、方块数、端口坐标；save=true 时写出 .schem。失败时返回结构化 failure 和每种布局的 attempts。",
             "inputSchema": { "type": "object", "properties": physical }
+        },
+        {
+            "name": "redforge_dot_matrix",
+            "description": "生成 P3 点阵屏（4×4 或 16×16 帧缓冲 + 扫描显示控制器），返回尺寸、方块数、网络数与端口坐标；save=true 时写出 .schem / .litematic / harness 时序 spec。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "size": { "type": "integer", "enum": [4, 16], "description": "点阵屏边长：4 或 16，默认 4" },
+                    "save": { "type": "boolean", "description": "是否写出 .schem / .litematic / .json，默认 false" },
+                    "out": { "type": "string", "description": "相对工程根目录的输出基名（可省略扩展名），默认 redforge-out/dot_matrix_<dim>" },
+                    "origin": { "type": "string", "description": "时序 spec 的粘贴原点 x,y,z；默认取 RF_SPEC_ORIGIN 或 1612,80,2500" }
+                }
+            }
         },
         {
             "name": "redforge_list_examples",
@@ -471,6 +485,42 @@ fn tool_physical(root: &Path, args: &Value) -> Result<Value, String> {
             }))
         }
     }
+}
+
+fn tool_dot_matrix(root: &Path, args: &Value) -> Result<Value, String> {
+    let size = crate::dot_matrix::size_from_value(args.get("size"))?;
+    let origin = crate::dot_matrix::resolve_origin(args.get("origin").and_then(Value::as_str))?;
+    let started = Instant::now();
+    let matrix = crate::dot_matrix::build(size)?;
+    let info = crate::dot_matrix::info_json(&matrix, size, started.elapsed().as_millis());
+    let ports = crate::dot_matrix::ports_json(&matrix);
+    let save = args.get("save").and_then(Value::as_bool).unwrap_or(false);
+    let mut saved = Value::Null;
+    if save {
+        let raw = args
+            .get("out")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "redforge-out/{}",
+                    crate::dot_matrix::default_base_name(size)
+                )
+            });
+        let base = crate::dot_matrix::safe_output_base(root, &raw)?;
+        let paths = crate::dot_matrix::write_artifacts(&matrix, size, &base, origin)?;
+        saved = json!({
+            "schematic": relative(root, &paths.schematic),
+            "spec": relative(root, &paths.spec),
+            "litematic": relative(root, &paths.litematic),
+        });
+    }
+    Ok(json!({
+        "ok": true,
+        "dotMatrix": info,
+        "ports": ports,
+        "saved": saved,
+    }))
 }
 
 fn tool_list_examples(root: &Path) -> Result<Value, String> {
@@ -816,6 +866,7 @@ mod tests {
             "redforge_eval",
             "redforge_wave",
             "redforge_physical",
+            "redforge_dot_matrix",
             "redforge_list_examples",
             "redforge_read_file",
             "redforge_write_file",
@@ -956,6 +1007,46 @@ mod tests {
         );
         assert!(tool_read_file(&root, &json!({ "path": "examples/not1.txt" })).is_err());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dot_matrix_tool_reports_board_and_saves_artifacts() {
+        let root = temp_root("dotmatrix");
+        let value = tool_dot_matrix(
+            &root,
+            &json!({ "size": 4, "save": true, "out": "redforge-out/board" }),
+        )
+        .expect("save dot matrix");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["dotMatrix"]["dim"], "4x4");
+        assert_eq!(value["dotMatrix"]["ticksPerStep"], 200);
+        assert!(value["dotMatrix"]["blocks"].as_u64().unwrap() > 0);
+        assert_eq!(value["ports"]["inputs"].as_array().unwrap().len(), 9);
+        assert_eq!(value["ports"]["outputs"].as_array().unwrap().len(), 16);
+        assert_eq!(value["ports"]["inputs"][0]["key"], "clk[0]");
+        assert_eq!(value["ports"]["inputs"][0]["name"], "clk");
+        assert_eq!(value["ports"]["outputs"][0]["key"], "pixel_r0_c0");
+        assert_eq!(value["saved"]["schematic"], "redforge-out/board.schem");
+        assert_eq!(value["saved"]["spec"], "redforge-out/board.json");
+        assert_eq!(value["saved"]["litematic"], "redforge-out/board.litematic");
+        assert!(root.join("redforge-out/board.schem").is_file());
+        assert!(root.join("redforge-out/board.json").is_file());
+        assert!(root.join("redforge-out/board.litematic").is_file());
+        let spec: Value = serde_json::from_str(
+            &fs::read_to_string(root.join("redforge-out/board.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(spec["schematic"], "board.schem");
+        assert_eq!(spec["advanceTicks"], 200);
+        assert_eq!(spec["cases"].as_array().unwrap().len(), 2);
+
+        assert!(tool_dot_matrix(&root, &json!({ "size": 5 })).is_err());
+        assert!(tool_dot_matrix(
+            &root,
+            &json!({ "size": 4, "save": true, "out": "../escape" })
+        )
+        .is_err());
         let _ = fs::remove_dir_all(&root);
     }
 

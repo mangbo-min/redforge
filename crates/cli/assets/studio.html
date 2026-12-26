@@ -24,6 +24,11 @@
         <option value="linear">线性布局</option>
       </select>
       <button id="btn-physical" title="真实布局布线并导出 .schem">物理构建</button>
+      <select id="dotmatrix-size" class="layout-select" title="点阵屏尺寸">
+        <option value="4">4×4 点阵</option>
+        <option value="16">16×16 点阵</option>
+      </select>
+      <button id="btn-dotmatrix" title="生成 P3 点阵屏并导出 .schem / .litematic / spec">点阵屏</button>
       <button id="btn-blocks" title="用积木拼电路并生成代码">积木</button>
     </div>
   </header>
@@ -63,6 +68,7 @@
         <p><kbd>Ctrl</kbd> + <kbd>Enter</kbd> 编译整个工程</p>
         <p>诊断会标出文件和行号，点击即可跳到对应文件。</p>
         <p>物理构建会真实布局布线，复杂电路需要数秒到数分钟。</p>
+        <p>「点阵屏」独立生成 4×4 / 16×16 帧缓冲扫描屏，不依赖当前 DSL。</p>
         <p>产物写入项目下的 <code>redforge-out/</code>。</p>
       </section>
     </aside>

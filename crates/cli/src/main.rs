@@ -9,10 +9,12 @@
 //!   redforge physical <file.rf> [-o OUT]       导出真实红石 .schem / .litematic
 //!   redforge physical <file.rf> [-o OUT]       real-redstone .schem / .litematic export
 //!   redforge gui      [--port N] [--no-open]   打开图形工作台（本地 Web 面板）
+//!   redforge dot_matrix [--size 4|16] [-o BASE] [--origin x,y,z]  生成 P3 点阵屏与验收产物
 //!   redforge mcp      [--dir DIR]              MCP Server（stdio）
 //!   redforge lsp      [--dir DIR]              LSP Server（stdio）
 //!   redforge ast    <file.rf>                打印 AST（调试）
 
+mod dot_matrix;
 mod engine;
 mod lsp;
 mod mcp;
@@ -56,6 +58,9 @@ fn main() -> ExitCode {
     }
     if args[0] == "lsp" {
         return lsp::run(&args[1..]);
+    }
+    if matches!(args[0].as_str(), "dot_matrix" | "dot-matrix" | "matrix") {
+        return dot_matrix::run(&args[1..]);
     }
 
     let Cli {
@@ -707,6 +712,7 @@ fn usage() {
          \x20 redforge layout <file.rf... | dir> [--top NAME]\n\
          \x20 redforge export <file.rf... | dir> [--top NAME] [-o OUT.(litematic|schem)]\n\
          \x20 redforge physical <file.rf... | dir> [--top NAME] [-o OUT.(schem|litematic)] [--layout auto|layered|linear]\n\
+         \x20 redforge dot_matrix [--size 4|16] [-o BASE] [--origin x,y,z]  点阵屏与验收产物\n\
          \x20 redforge gui      [--port N] [--no-open] [--dir DIR]   图形工作台\n\
          \x20 redforge mcp      [--dir DIR]                         MCP Server（stdio）\n\
          \x20 redforge lsp      [--dir DIR]                         LSP Server（stdio）\n\

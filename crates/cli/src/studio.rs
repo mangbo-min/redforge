@@ -27,6 +27,7 @@ use redforge_core::physical::build::{
     build_report_with_strategy, BuildAttempt, BuildError, BuildFailure, Built, LayoutStrategy,
 };
 use redforge_core::physical::PhysicalBlock;
+use redforge_core::physical::PhysicalGrid;
 use redforge_core::project::ProjectFile;
 use redforge_core::{sim, ExportOptions};
 
@@ -227,6 +228,7 @@ fn route(request: &Request, root: &Path) -> Response {
         ("POST", "/api/eval") => eval_response(request),
         ("POST", "/api/wave") => wave_response(request),
         ("POST", "/api/physical") => physical_response(request, root),
+        ("POST", "/api/dot_matrix") => dot_matrix_response(request, root),
         ("POST", "/api/save") => save_response(request, root),
         ("GET", "/favicon.ico") => Response {
             status: 204,
@@ -312,6 +314,20 @@ impl PhysicalRequest {
     fn project(&self) -> Vec<ProjectFile> {
         project_files(&self.files, &self.source)
     }
+}
+
+#[derive(Deserialize)]
+struct DotMatrixRequest {
+    #[serde(default)]
+    size: Option<Value>,
+    #[serde(default = "default_true")]
+    save: bool,
+    /// 相对工程根目录的输出基名；缺省 `redforge-out/dot_matrix_<dim>`。
+    #[serde(default)]
+    out: Option<String>,
+    /// 显式 `x,y,z` 粘贴原点；缺省取 `RF_SPEC_ORIGIN` 或默认值。
+    #[serde(default)]
+    origin: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -614,6 +630,73 @@ fn physical_response(request: &Request, root: &Path) -> Response {
     }
 }
 
+/// 点阵屏面板：构建 4×4 / 16×16 板子，可选导出 `.schem` / `.litematic` / spec。
+fn dot_matrix_response(request: &Request, root: &Path) -> Response {
+    let body: DotMatrixRequest = match parse_json(request) {
+        Ok(v) => v,
+        Err(res) => return res,
+    };
+    let size = match crate::dot_matrix::size_from_value(body.size.as_ref()) {
+        Ok(size) => size,
+        Err(error) => return json_response(200, &json!({ "ok": false, "error": error })),
+    };
+    let origin = match crate::dot_matrix::resolve_origin(body.origin.as_deref()) {
+        Ok(origin) => origin,
+        Err(error) => return json_response(200, &json!({ "ok": false, "error": error })),
+    };
+    let started = Instant::now();
+    let matrix = match crate::dot_matrix::build(size) {
+        Ok(matrix) => matrix,
+        Err(error) => return json_response(200, &json!({ "ok": false, "error": error })),
+    };
+    let build_ms = started.elapsed().as_millis();
+    let info = crate::dot_matrix::info_json(&matrix, size, build_ms);
+    let ports = crate::dot_matrix::ports_json(&matrix);
+    let layers = grid_layers_json(&matrix.grid);
+    let mut saved = Value::Null;
+    let mut save_error = None;
+    if body.save {
+        let raw = body.out.unwrap_or_else(|| {
+            format!(
+                "redforge-out/{}",
+                crate::dot_matrix::default_base_name(size)
+            )
+        });
+        match crate::dot_matrix::safe_output_base(root, &raw) {
+            Ok(base) => match crate::dot_matrix::write_artifacts(&matrix, size, &base, origin) {
+                Ok(paths) => {
+                    saved = json!({
+                        "schematic": relative_to(root, &paths.schematic),
+                        "spec": relative_to(root, &paths.spec),
+                        "litematic": relative_to(root, &paths.litematic),
+                    });
+                }
+                Err(error) => save_error = Some(error),
+            },
+            Err(error) => save_error = Some(error),
+        }
+    }
+    json_response(
+        200,
+        &json!({
+            "ok": true,
+            "dotMatrix": info,
+            "ports": ports,
+            "layers": layers,
+            "saved": saved,
+            "saveError": save_error,
+            "elapsedMs": started.elapsed().as_millis(),
+        }),
+    )
+}
+
+fn relative_to(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 /// 把一次物理构建失败展开成前端可读的结构。
 pub(crate) fn build_failure_json(failure: &BuildFailure) -> Value {
     let mut value = json!({
@@ -845,8 +928,12 @@ fn safe_project_path(raw: &str) -> Option<PathBuf> {
 }
 
 fn layers_json(built: &Built) -> Value {
+    grid_layers_json(&built.grid)
+}
+
+fn grid_layers_json(grid: &PhysicalGrid) -> Value {
     let mut layers: BTreeMap<u32, Vec<Value>> = BTreeMap::new();
-    for (pos, block) in built.grid.blocks() {
+    for (pos, block) in grid.blocks() {
         layers
             .entry(pos.y)
             .or_default()
@@ -1410,6 +1497,58 @@ mod tests {
         let value = body_json(&response);
         assert_eq!(value["ok"], false);
         assert!(!value["diags"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dot_matrix_endpoint_builds_and_saves_artifacts() {
+        let root = temp_root("dot_matrix");
+        let request = post("/api/dot_matrix", r#"{"size":4,"save":true}"#);
+        let response = route(&request, &root);
+        assert_eq!(response.status, 200);
+        let value = body_json(&response);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["dotMatrix"]["dim"], "4x4");
+        assert_eq!(value["dotMatrix"]["rows"], 4);
+        assert_eq!(value["dotMatrix"]["ticksPerStep"], 200);
+        assert!(value["dotMatrix"]["blocks"].as_u64().unwrap() > 0);
+        assert_eq!(value["ports"]["inputs"].as_array().unwrap().len(), 9);
+        assert_eq!(value["ports"]["outputs"].as_array().unwrap().len(), 16);
+        assert_eq!(value["ports"]["inputs"][0]["key"], "clk[0]");
+        assert_eq!(value["ports"]["outputs"][0]["key"], "pixel_r0_c0");
+        assert!(value["layers"].as_array().unwrap().len() >= 2);
+        assert_eq!(
+            value["saved"]["schematic"],
+            "redforge-out/dot_matrix_4x4.schem"
+        );
+        assert_eq!(value["saved"]["spec"], "redforge-out/dot_matrix_4x4.json");
+        assert_eq!(
+            value["saved"]["litematic"],
+            "redforge-out/dot_matrix_4x4.litematic"
+        );
+        assert!(root.join("redforge-out/dot_matrix_4x4.schem").is_file());
+        assert!(root.join("redforge-out/dot_matrix_4x4.json").is_file());
+        assert!(root.join("redforge-out/dot_matrix_4x4.litematic").is_file());
+
+        let spec: Value = serde_json::from_str(
+            &fs::read_to_string(root.join("redforge-out/dot_matrix_4x4.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(spec["schematic"], "dot_matrix_4x4.schem");
+        assert_eq!(spec["advanceTicks"], 200);
+        assert_eq!(spec["cases"].as_array().unwrap().len(), 2);
+
+        let bad = route(&post("/api/dot_matrix", r#"{"size":8}"#), &root);
+        let bad = body_json(&bad);
+        assert_eq!(bad["ok"], false);
+        assert!(bad["error"].as_str().unwrap().contains("4 或 16"));
+        assert!(body_json(&route(
+            &post("/api/dot_matrix", r#"{"size":4,"origin":"1,2"}"#),
+            &root
+        ))["error"]
+            .as_str()
+            .unwrap()
+            .contains("x,y,z"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

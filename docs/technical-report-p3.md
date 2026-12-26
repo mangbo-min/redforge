@@ -43,9 +43,9 @@ P3 点阵屏是独立项目，要求自带帧缓冲/显存，主电路只通过�
   - 显示消隐链避免二进制计数器多位翻转时的译码毛刺；
   - 同样的同步 `rst` 清零到 `row0`。
 
-不在范围内：8×8、灰度/彩色、通用显存编译器、把点阵接入 Studio 画布。
-这些留给后续里程碑，见 §6。DSL 的 unpacked 数组与动态位索引已在 P3 第 6 项
-独立补齐，但本文的点阵模块仍不依赖它们。
+不在范围内：8×8、灰度/彩色、通用显存编译器。点阵屏作为独立面板接入 CLI / MCP /
+Studio（§4.6），不依赖 DSL 画布；更多尺寸与通用显存留给后续里程碑，见 §6。DSL 的
+unpacked 数组与动态位索引已在 P3 第 6 项独立补齐，但本文的点阵模块仍不依赖它们。
 
 ## 2. 硬件结构
 
@@ -322,7 +322,8 @@ watchdog（此前一次运行在 case 切换时超时崩溃）。该清理只影
   1. **clk 低时写满 16 行并扫描整帧，再改写单行**：只有扫描到该行时灯才更新；
   2. **`we=0` 时总线变化无效，写入未被扫描的行只改显存**，扫描到才显示。
 
-  期望值由 `examples/dot_matrix.rs` 的软件模型逐步生成：模型按真实语义维护
+  期望值由 `physical::dot_matrix_spec`（示例 `examples/dot_matrix.rs`、CLI、MCP、
+  Studio 共用）的软件模型逐步生成：模型按真实语义维护
   显存、显示锁存、4 位二进制计数器；初始化步骤不检查输出（空 `expect`），
   只在清零并扫描完整一圈后断言全灭。生成的 `.schem`、spec、`.litematic` 由
   同一构建器和生成器确定性产出。
@@ -384,6 +385,27 @@ $env:RF_TICK_RATE = "500"
 node vanilla\run_vanilla_spec.js specs\dot_matrix_16x16.json --base 9000,-60,4000
 ```
 
+### 4.6 入口（CLI / MCP / Studio）
+
+构建与 spec 生成已从示例抽到共享库模块，四个入口使用同一份代码，产物与 §4.4
+哈希逐字节一致：
+
+- `redforge-core::physical::dot_matrix_spec`：软件时序模型与 spec 生成
+  （`build_spec_with_origin`、`ticks_for`、`resolve_origin`）；
+- `crates/cli/src/dot_matrix.rs`：共享的尺寸解析、构建、产物写出、端口坐标与
+  路径校验；
+- **CLI**：`redforge dot_matrix [--size 4|16] [-o BASE] [--origin x,y,z]`，写出
+  `BASE.schem` / `BASE.json` / `BASE.litematic`，默认基名
+  `dot_matrix_<dim>`；`-o` 可用 `.schem` 等已知扩展名或纯基名；
+- **MCP**：`redforge_dot_matrix { size, save, out, origin }`，返回 `dotMatrix`
+  统计、`ports`（`key` + 坐标）与 `saved`；`save=true` 时写到工程根目录下
+  `redforge-out/dot_matrix_<dim>.*`（或 `out` 指定基名），路径校验拒绝绝对路径
+  与 `..`；
+- **Studio**：顶部「点阵屏」按钮 + 尺寸下拉，`POST /api/dot_matrix
+  { size, save, out?, origin? }`，返回 `dotMatrix`、`ports`、按 Y 层的
+  `layers` 与 `saved`，前端复用物理预览/端口面板展示结构并导出到
+  `redforge-out/dot_matrix_<dim>.*`。
+
 ## 5. 发布边界
 
 - 需要显式 `rst` 脉冲确定扫描起始相位；不提供上电自动复位保证。
@@ -395,8 +417,8 @@ node vanilla\run_vanilla_spec.js specs\dot_matrix_16x16.json --base 9000,-60,400
 - 扫描路径是真实红石布线：4×4 官方 1.20.4 实测 `clk` 上升沿到整行灯稳定
   最坏约 120 tick，验收 spec 每步 200 tick；16×16 经低延迟布局后最坏路径
   可在 400 tick 内稳定，验收 spec 每步 400 tick，更快的时钟不在保证范围内。
-- 4×4 与 16×16 都是单色演示级模块，不是通用显存编译器；点阵屏尚未接入 Studio
-  画布（DSL 已另行支持 unpacked 数组与动态位索引，见 README 的 DSL 支持表）。
+- 点阵屏已通过独立面板/工具接入 CLI / MCP / Studio（§4.6），不占用 DSL 编辑画布；
+  DSL 另行支持 unpacked 数组与动态位索引（见 README 的 DSL 支持表）。
 - MCHPRS 仅用于快速回归，官方 1.20.4 验收才是最终判定。
 - 4×4 已验收产物保持不变；16×16 的 `.schem`/spec/`.litematic` 为本次新增
   构建产物。

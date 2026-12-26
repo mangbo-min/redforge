@@ -263,6 +263,11 @@ cargo run -p redforge-cli -- gui
 - **积木编辑器**：点「积木」打开画布，添加输入/输出/AND/OR/XOR/NOT，拖拽移动、
   点端口连线，一键生成 `examples/blocks_top.rf`；积木布局存在浏览器本地。
 - **物理端口**：物理构建后列出每个输入拉杆 / 输出红石灯的坐标，方便在游戏里接线。
+- **点阵屏面板**：顶部「点阵屏」按钮配合尺寸下拉（4×4 / 16×16）独立生成 P3 帧缓冲
+  扫描屏，不依赖当前 DSL；构建后预览按 Y 层查看结构、端口面板列出拉杆与红石灯坐标，
+  并把 `.schem` / `.litematic` / 时序 spec 写到 `redforge-out/dot_matrix_<dim>.*`。
+  Studio 通过 `POST /api/dot_matrix`（`{size, save, out?, origin?}`）调用与 CLI/MCP
+  相同的构建与 spec 生成代码。
 - **实体七段套件**：`seg[6:0]` 的小设计（包括 `seven_seg_kit.rf`）会自动把 7 盏灯
   排成 a–g 数码管，并给每段留出独立的直通馈线；大译码器仍使用原来的灯列，
   避免把板子拉得过宽。
@@ -272,7 +277,8 @@ cargo run -p redforge-cli -- gui
 - Ctrl+S 保存当前文件；「另存为」可把当前内容写到工程内的任意相对路径。
 - 工程根目录由 `redforge gui --dir DIR` 指定，默认是当前目录。
 
-已知限制：失败定位与重跑尚未做成独立面板；点阵屏是后续独立工作。这些排在 M5-b / M6。
+已知限制：失败定位与重跑尚未做成独立面板；16×16 点阵屏构建约 18 秒（release），
+复杂设计的物理构建可能需要数秒到数分钟。
 
 细节见 [M5-a 技术报告](docs/technical-report-m5a.md) 与
 [ADR-0007](docs/adr/0007-local-web-studio.md)。
@@ -395,9 +401,26 @@ P3 是独立显示子系统，主电路只通过写总线改显存，扫描刷�
 在 MCHPRS 和官方 1.20.4 均 PASS 2/2（16×16 为 301 步、每步 400 tick；官方
 `RF_TICK_RATE=500` 下约 285 秒）。
 
-`DotMatrix` 与示例生成器同时导出 Sponge `.schem`、Litematica `.litematic`
-和 harness 时序 spec；`PhysicalGrid::to_litematic` 与 `redforge physical -o
-OUT.litematic` 复用同一套 NBT 导出代码。
+`DotMatrix`、`redforge dot_matrix`、MCP 工具 `redforge_dot_matrix` 与 Studio 点阵屏
+面板共用同一份布局构建与时序 spec 生成代码（`physical::dot_matrix` 与
+`physical::dot_matrix_spec`），都导出 Sponge `.schem`、Litematica `.litematic` 和
+harness 时序 spec；`PhysicalGrid::to_litematic` 与 `redforge physical -o
+OUT.litematic` 复用同一套 NBT 导出代码。正式入口：
+
+```powershell
+# CLI：按输出基名写出 BASE.schem / BASE.json / BASE.litematic
+redforge dot_matrix --size 4  -o .\redforge-out\dot_matrix_4x4
+redforge dot_matrix --size 16 -o .\redforge-out\dot_matrix_16x16 --origin 1612,80,2500
+
+# MCP：size=4|16，save=true 时在工程目录内写出三个产物；返回统计与端口坐标
+# {"name":"redforge_dot_matrix","arguments":{"size":16,"save":true,"out":"redforge-out/dot_matrix_16x16"}}
+
+# Studio：顶部「点阵屏」+ 尺寸下拉，等价于 POST /api/dot_matrix {"size":16,"save":true}
+```
+
+> `-o` 是输出基名：`.schem` / `.json` / `.litematic` 会并排写到同一目录。名字只由
+> 输出基名决定（spec 里的 `schematic` 是 `.schem` 的文件名），需要严格还原 harness
+> 已验收的 `specs/dot_matrix_*.json` 时，请用下方示例按原路径分别写出。
 
 ```powershell
 # 生成 4×4 或 16×16 的板子、litematic 与时序 spec
@@ -570,6 +593,8 @@ redforge lsp --dir C:\path\to\project
 | `cell` 模块实例化（多文件层次） | ✅（M5-b，递归展开） |
 | 多文件工程与文件级诊断 | ✅（M5-b） |
 | Studio 工程树 / 积木编辑器 / 波形 / 构建失败定位 | ✅（M5-b） |
+| Studio 点阵屏面板（P3 4×4 / 16×16） | ✅（生成、导出与按层预览） |
+| P3 点阵屏 CLI / MCP 入口（`redforge dot_matrix` / `redforge_dot_matrix`） | ✅ |
 | MCP Server（stdio）与 AI 工具集 | ✅（M6） |
 | LSP 实时诊断 + 补全 + 跳转/引用/重命名/格式化 | ✅（M1-d，基于已打开文件的词法索引） |
 | `cell` 标准单元实例化 | ⏳ 后续 |
