@@ -4,14 +4,18 @@
 //! * 组合逻辑：assign、always @(*)、if/else、case、拼接、位选
 //! * 时序逻辑：always @(posedge clk [or negedge rst]) → D 触发器
 //! * 位宽推断、常量折叠、基本的多驱动与未定义检查
+//! * 赋值右侧组合函数内联、标准单元（`cell`）实例化与 `@redstone(...)` 属性
+//! * 编译期 `for` 展开在进入本阶段前由 `unroll` 完成
 //!
-//! 标准单元实例化（cell）与函数调用留给 M2。
+//! Covers combinational functions, standard-cell instances and module
+//! `@redstone(...)` attributes; compile-time `for` loops are unrolled first.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::*;
 use crate::diag::{DiagBag, Span};
 use crate::ir::{Direction, Driver, Gate, Netlist, Op, PortInfo, Reset, Value};
+use crate::options::parse_redstone_options;
 
 pub struct Elaborator<'a> {
     bag: &'a mut DiagBag,
@@ -43,7 +47,15 @@ impl<'a> Elaborator<'a> {
             },
             None => &modules[0],
         };
-        let flat = crate::flatten::flatten(modules, module, self.bag);
+        // 编译期 for 展开必须先于模块实例内联：展开后的语句/实例才能被统一加前缀。
+        // Compile-time `for` unrolling must run before module inlining so that
+        // generated statements and instances get the parent's instance prefix.
+        let unrolled = crate::unroll::unroll_modules(modules, self.bag);
+        let top_module = unrolled
+            .iter()
+            .find(|m| m.name == module.name)
+            .unwrap_or(&unrolled[0]);
+        let flat = crate::flatten::flatten(&unrolled, top_module, self.bag);
         Ctx::new(self.bag).run(&flat)
     }
 }
@@ -87,6 +99,20 @@ struct Ctx<'a> {
     widths: HashMap<String, usize>,
     kinds: HashMap<String, SignalKind>,
     arrays: HashMap<String, ArrayInfo>,
+    functions: HashMap<String, Function>,
+    /// 函数调用期间的局部变量宽度表（与 `widths` 分开，避免污染模块命名空间）。
+    /// Width table for inlined function locals, kept separate from module signals.
+    local_widths: HashMap<String, usize>,
+    /// 当前是否正在内联函数体（用于拒绝时序/非阻塞语句）。
+    /// Whether we are currently lowering an inlined function body.
+    in_function: bool,
+    /// 函数调用栈，用于检测递归。
+    /// Function call stack for recursion detection.
+    call_stack: Vec<String>,
+    /// 已实例化的标准单元实例名，用于检测重名。
+    /// Instantiated standard-cell instance names for duplicate detection.
+    instances: HashSet<String>,
+    lib: crate::cells::Library,
     top: String,
 }
 
@@ -100,12 +126,22 @@ impl<'a> Ctx<'a> {
             widths: HashMap::new(),
             kinds: HashMap::new(),
             arrays: HashMap::new(),
+            functions: HashMap::new(),
+            local_widths: HashMap::new(),
+            in_function: false,
+            call_stack: Vec::new(),
+            instances: HashSet::new(),
+            lib: crate::cells::Library::embedded(),
             top: String::new(),
         }
     }
 
     fn run(mut self, module: &Module) -> Netlist {
         self.top = module.name.clone();
+        for f in &module.functions {
+            self.functions.insert(f.name.clone(), f.clone());
+        }
+        let options = parse_redstone_options(&module.attrs, self.bag);
 
         // 一、声明所有端口
         for port in &module.ports {
@@ -180,14 +216,21 @@ impl<'a> Ctx<'a> {
                         self.exec_clocked(edges, body, *span);
                     }
                 },
-                Item::Cell { ty, name, span, .. } => {
+                Item::Cell {
+                    ty,
+                    name,
+                    conns,
+                    span,
+                    ..
+                } => {
+                    self.lower_cell(ty, name, conns, *span);
+                }
+                Item::LoopVar { .. } | Item::For { .. } => {
+                    // 循环声明与模块级 for 已由 unroll 消费；若仍出现说明是未展开的残留。
                     self.bag.error(
-                        "E4100",
-                        *span,
-                        format!(
-                            "标准单元 `{}` 实例 `{}` 尚未接入单元库（计划 M2）",
-                            ty, name
-                        ),
+                        "E2016",
+                        item_span(item),
+                        "for 循环未能展开（可能嵌套在非法位置或不是常量边界）",
                     );
                 }
             }
@@ -232,6 +275,7 @@ impl<'a> Ctx<'a> {
             ports,
             values: self.values,
             gates: self.gates,
+            options,
         }
     }
 
@@ -322,6 +366,30 @@ impl<'a> Ctx<'a> {
             width: width.max(1),
             name: name.into(),
             reset: None,
+            cell: None,
+        });
+        self.new_value(width, Driver::Gate(gi), None)
+    }
+
+    /// 新建一个显式指定标准单元 ID 的门（`cell rs_nand2 u(...)`）。
+    /// Create a gate bound to an explicit standard-cell ID.
+    fn new_gate_cell(
+        &mut self,
+        op: Op,
+        args: Vec<usize>,
+        width: usize,
+        name: impl Into<String>,
+        cell: Option<String>,
+        reset: Option<Reset>,
+    ) -> usize {
+        let gi = self.gates.len();
+        self.gates.push(Gate {
+            op,
+            args,
+            width: width.max(1),
+            name: name.into(),
+            reset,
+            cell,
         });
         self.new_value(width, Driver::Gate(gi), None)
     }
@@ -460,7 +528,17 @@ impl<'a> Ctx<'a> {
             ExprKind::Slice(base, hi, lo) => {
                 let bv = self.lower(base, env);
                 let bw = self.width_of(bv);
-                let (mut hi, mut lo) = (*hi, *lo);
+                let hv = self.lower(hi, env);
+                let lv = self.lower(lo, env);
+                let (Some(h), Some(l)) = (self.const_of(hv), self.const_of(lv)) else {
+                    self.bag.error(
+                        "E3002",
+                        e.span,
+                        "位选边界必须是常量表达式（循环变量会在展开阶段替换为常量）",
+                    );
+                    return self.new_const(1, 0);
+                };
+                let (mut hi, mut lo) = (h as u32, l as u32);
                 if hi < lo {
                     self.bag
                         .warning("W3003", e.span, "位选高低位颠倒，已自动交换");
@@ -485,15 +563,233 @@ impl<'a> Ctx<'a> {
                     format!("slice_{}_{}", hi, lo),
                 )
             }
-            ExprKind::Call(name, _) => {
+            ExprKind::Call(name, args) => self.lower_call(name, args, e.span, env),
+        }
+    }
+
+    /// 内联组合函数调用：参数在调用方环境里求值，函数体在隔离的局部环境执行，
+    /// 以函数名作为返回值变量。
+    /// Inline a combinational function call with an isolated local environment.
+    fn lower_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+        env: &HashMap<String, usize>,
+    ) -> usize {
+        let func = match self.functions.get(name).cloned() {
+            Some(f) => f,
+            None => {
+                self.bag
+                    .error("E3010", span, format!("未知函数 `{}`", name));
+                return self.new_const(1, 0);
+            }
+        };
+        if self.call_stack.iter().any(|n| n == name) {
+            self.bag
+                .error("E3011", span, format!("函数 `{}` 不支持递归调用", name));
+            return self.new_const(range_width(func.ret_width), 0);
+        }
+        if args.len() != func.inputs.len() {
+            self.bag.error(
+                "E3012",
+                span,
+                format!(
+                    "函数 `{}` 需要 {} 个参数，实际传入 {} 个",
+                    name,
+                    func.inputs.len(),
+                    args.len()
+                ),
+            );
+            return self.new_const(range_width(func.ret_width), 0);
+        }
+        // 参数在调用方环境求值，之后切换到函数私有环境。
+        let mut arg_vals = Vec::with_capacity(args.len());
+        for (param, arg) in func.inputs.iter().zip(args.iter()) {
+            let v = self.lower(arg, env);
+            let fitted = self.fit_width(v, param.bit_width(), arg.span);
+            arg_vals.push(fitted);
+        }
+
+        let ret_w = range_width(func.ret_width);
+        let mut local_env: HashMap<String, usize> = HashMap::new();
+        let mut local_widths: HashMap<String, usize> = HashMap::new();
+        local_widths.insert(func.name.clone(), ret_w);
+        let ret_val = self.new_value(ret_w, Driver::Const(0), Some(format!("{}__ret", func.name)));
+        local_env.insert(func.name.clone(), ret_val);
+        for (param, val) in func.inputs.iter().zip(arg_vals) {
+            if local_widths
+                .insert(param.name.clone(), param.bit_width())
+                .is_some()
+            {
                 self.bag.error(
-                    "E3010",
-                    e.span,
-                    format!("未知函数 `{}`（MVP 暂不支持函数调用）", name),
+                    "E3013",
+                    param.span,
+                    format!("函数 `{}` 的参数 `{}` 重复", name, param.name),
                 );
-                self.new_const(1, 0)
+            }
+            local_env.insert(param.name.clone(), val);
+        }
+
+        // 收集函数体内的全部局部声明（函数作用域），分配独立值。
+        let mut decls = Vec::new();
+        collect_decls_block(&func.body, &mut decls);
+        for (dname, dwidth, dspan) in decls {
+            if local_widths.contains_key(&dname) {
+                self.bag.error(
+                    "E3013",
+                    dspan,
+                    format!("函数 `{}` 的局部变量 `{}` 与参数或返回值重名", name, dname),
+                );
+                continue;
+            }
+            let w = range_width(dwidth);
+            local_widths.insert(dname.clone(), w);
+            let v = self.new_value(
+                w,
+                Driver::Const(0),
+                Some(format!("{}__{}", func.name, dname)),
+            );
+            local_env.insert(dname, v);
+        }
+
+        let saved_widths = std::mem::replace(&mut self.local_widths, local_widths);
+        let saved_in_fn = std::mem::replace(&mut self.in_function, true);
+        self.call_stack.push(name.to_string());
+        self.exec_block(&func.body, &mut local_env);
+        self.call_stack.pop();
+        self.in_function = saved_in_fn;
+        self.local_widths = saved_widths;
+
+        let out = local_env
+            .get(&func.name)
+            .copied()
+            .unwrap_or_else(|| self.new_const(ret_w, 0));
+        self.fit_width(out, ret_w, span)
+    }
+
+    /// 实例化标准单元（`cell rs_nand2 u(.a(x), .b(y), .y(z));`）。
+    /// 连接按单元库端口名校验，输出回写到调用方环境。
+    /// Instantiate a standard cell from the embedded library.
+    fn lower_cell(&mut self, ty: &str, name: &str, conns: &[(String, Expr)], span: Span) {
+        let def = match self.lib.cells.iter().find(|c| c.id == ty).cloned() {
+            Some(d) => d,
+            None => {
+                self.bag.error(
+                    "E4100",
+                    span,
+                    format!("未知的模块或标准单元 `{}`（实例 `{}`）", ty, name),
+                );
+                return;
+            }
+        };
+        if !self.instances.insert(name.to_string()) || self.widths.contains_key(name) {
+            self.bag
+                .error("E3001", span, format!("重复定义 `{}`", name));
+            return;
+        }
+        let mut output_expr: Option<&Expr> = None;
+        let mut seen_inputs: HashSet<String> = HashSet::new();
+        let out_name = def.outputs[0].as_str();
+        for (port, expr) in conns {
+            if port == out_name {
+                if output_expr.is_some() {
+                    self.bag.error(
+                        "E3022",
+                        span,
+                        format!("单元 `{}` 的输出端口 `{}` 重复连接", ty, port),
+                    );
+                }
+                output_expr = Some(expr);
+                continue;
+            }
+            if !def.inputs.iter().any(|p| p == port) {
+                self.bag
+                    .error("E3022", span, format!("单元 `{}` 没有端口 `{}`", ty, port));
+            } else if !seen_inputs.insert(port.clone()) {
+                self.bag.error(
+                    "E3022",
+                    span,
+                    format!("单元 `{}` 的输入端口 `{}` 重复连接", ty, port),
+                );
             }
         }
+        let Some(out_expr) = output_expr else {
+            self.bag.error(
+                "E3021",
+                span,
+                format!("单元 `{}` 实例 `{}` 缺少输出连接 `.{}`", ty, name, out_name),
+            );
+            return;
+        };
+        let mut lowered: HashMap<&str, usize> = HashMap::new();
+        let mut arg_vals: Vec<usize> = Vec::new();
+        for pin in &def.inputs {
+            let Some(expr) = conns.iter().find(|(p, _)| p == pin).map(|(_, e)| e) else {
+                // rs_dff 的 rst 是可选异步复位端口，未连接即无复位。
+                if def.kind == crate::cells::CellKind::Dff && pin == "rst" {
+                    continue;
+                }
+                self.bag.error(
+                    "E3021",
+                    span,
+                    format!("单元 `{}` 实例 `{}` 的输入端口 `{}` 未连接", ty, name, pin),
+                );
+                arg_vals.push(self.new_const(1, 0));
+                continue;
+            };
+            let v = self.lower(expr, &self.env.clone());
+            if self.width_of(v) != 1 {
+                self.bag.error(
+                    "E3023",
+                    expr.span,
+                    format!(
+                        "标准单元 `{}` 的端口 `{}` 只接受 1 位信号（实际 {} 位）",
+                        ty,
+                        pin,
+                        self.width_of(v)
+                    ),
+                );
+            }
+            lowered.insert(pin.as_str(), v);
+            arg_vals.push(v);
+        }
+
+        let gname = format!("{}_{}", ty, name);
+        let op = match def.kind {
+            crate::cells::CellKind::Not => Op::Not,
+            crate::cells::CellKind::Buf => Op::Buf,
+            crate::cells::CellKind::And2 => Op::And,
+            crate::cells::CellKind::Or2 => Op::Or,
+            crate::cells::CellKind::Xor2 => Op::Xor,
+            crate::cells::CellKind::Nand2 => Op::Nand,
+            crate::cells::CellKind::Nor2 => Op::Nor,
+            crate::cells::CellKind::Mux2 => Op::Mux,
+            crate::cells::CellKind::Dff => Op::Dff,
+        };
+        let cell = Some(ty.to_string());
+        let out_val = if def.kind == crate::cells::CellKind::Dff {
+            let d = match lowered.get("d") {
+                Some(v) => *v,
+                None => arg_vals.first().copied().unwrap_or(0),
+            };
+            let clk = match lowered.get("clk") {
+                Some(v) => *v,
+                None => self.new_const(1, 0),
+            };
+            let reset = lowered.get("rst").map(|rst| Reset {
+                signal: *rst,
+                active_low: false,
+                value: self.new_const(1, 0),
+            });
+            self.new_gate_cell(Op::Dff, vec![d, clk], 1, gname, cell, reset)
+        } else {
+            self.new_gate_cell(op, arg_vals, 1, gname, cell, None)
+        };
+
+        let mut env = self.env.clone();
+        self.bind_lvalue(out_expr, out_val, span, &mut env);
+        self.env = env;
     }
 
     /// 数组元素读取。槽位 `slot` 对应声明下标 `lo + slot`。
@@ -667,6 +963,54 @@ impl<'a> Ctx<'a> {
         self.new_gate(op, args, w, op.name())
     }
 
+    /// 对位选常量边界求值：字面量、常量信号与由它们构成的算术/位运算表达式。
+    /// Evaluate a constant slice bound expression.
+    fn eval_bound(&self, e: &Expr, env: &HashMap<String, usize>) -> Option<u32> {
+        match &e.kind {
+            ExprKind::Int { value, .. } => Some(*value as u32),
+            ExprKind::Ident(name) => {
+                let id = *env.get(name)?;
+                self.const_of(id).map(|v| v as u32)
+            }
+            ExprKind::Unary(op, inner) => {
+                let v = self.eval_bound(inner, env)?;
+                match op {
+                    UnOp::Plus => Some(v),
+                    UnOp::Neg => Some(0u32.wrapping_sub(v)),
+                    UnOp::BitNot => Some(!v),
+                    UnOp::LogNot => Some(u32::from(v == 0)),
+                }
+            }
+            ExprKind::Binary(op, a, b) => {
+                let x = self.eval_bound(a, env)? as u128;
+                let y = self.eval_bound(b, env)? as u128;
+                let r = match op {
+                    BinOp::Add => x.checked_add(y)?,
+                    BinOp::Sub => x.checked_sub(y)?,
+                    BinOp::Mul => x.checked_mul(y)?,
+                    BinOp::Div | BinOp::Mod if y == 0 => return None,
+                    BinOp::Div => x / y,
+                    BinOp::Mod => x % y,
+                    BinOp::BitAnd => x & y,
+                    BinOp::BitOr => x | y,
+                    BinOp::BitXor => x ^ y,
+                    BinOp::Shl => x.checked_shl(u32::try_from(y).ok()?)?,
+                    BinOp::Shr => x.checked_shr(u32::try_from(y).ok()?)?,
+                    BinOp::Eq => u128::from(x == y),
+                    BinOp::Ne => u128::from(x != y),
+                    BinOp::Lt => u128::from(x < y),
+                    BinOp::Le => u128::from(x <= y),
+                    BinOp::Gt => u128::from(x > y),
+                    BinOp::Ge => u128::from(x >= y),
+                    BinOp::LogAnd => u128::from(x != 0 && y != 0),
+                    BinOp::LogOr => u128::from(x != 0 || y != 0),
+                };
+                Some(r as u32)
+            }
+            _ => None,
+        }
+    }
+
     fn as_bool(&mut self, v: usize) -> usize {
         if self.width_of(v) == 1 {
             return v;
@@ -700,7 +1044,12 @@ impl<'a> Ctx<'a> {
                         .error("E3008", span, format!("不能对输入端口 `{}` 赋值", name));
                     return;
                 }
-                let width = match self.widths.get(name).copied() {
+                let width = match self
+                    .widths
+                    .get(name)
+                    .or_else(|| self.local_widths.get(name))
+                    .copied()
+                {
                     Some(w) => w,
                     None => {
                         self.bag
@@ -743,6 +1092,15 @@ impl<'a> Ctx<'a> {
                 self.bag.error("E3009", span, "位选左值只能作用于信号名");
             }
             ExprKind::Slice(base, hi, lo) => {
+                let (Some(hi), Some(lo)) = (self.eval_bound(hi, env), self.eval_bound(lo, env))
+                else {
+                    self.bag.error(
+                        "E3002",
+                        span,
+                        "位选左值边界必须是常量表达式（循环变量会在展开阶段替换为常量）",
+                    );
+                    return;
+                };
                 if let Some(name) = base.as_ident() {
                     let name = name.to_string();
                     let width = self.width_of_name(&name, lhs.span);
@@ -750,8 +1108,7 @@ impl<'a> Ctx<'a> {
                         .get(&name)
                         .copied()
                         .unwrap_or_else(|| self.new_const(width, 0));
-                    if let Some(merged) = self.write_slice_value(old, width, *hi, *lo, v, lhs.span)
-                    {
+                    if let Some(merged) = self.write_slice_value(old, width, hi, lo, v, lhs.span) {
                         env.insert(name, merged);
                     }
                     return;
@@ -760,7 +1117,7 @@ impl<'a> Ctx<'a> {
                 if let Some((name, info, arr_idx)) = self.array_element_index(base) {
                     let old_el = self.lower_array_read(&name, info, arr_idx, env);
                     let Some(new_el) =
-                        self.write_slice_value(old_el, info.elem_width, *hi, *lo, v, lhs.span)
+                        self.write_slice_value(old_el, info.elem_width, hi, lo, v, lhs.span)
                     else {
                         return;
                     };
@@ -989,11 +1346,43 @@ impl<'a> Ctx<'a> {
     fn exec_stmt(&mut self, stmt: &Stmt, env: &mut HashMap<String, usize>) {
         match stmt {
             Stmt::Assign { lhs, rhs, span, .. } => {
+                if self.in_function
+                    && matches!(
+                        stmt,
+                        Stmt::Assign {
+                            nonblocking: true,
+                            ..
+                        }
+                    )
+                {
+                    self.bag.error(
+                        "E3014",
+                        *span,
+                        "函数只允许组合逻辑，不能使用非阻塞赋值 `<=`",
+                    );
+                    return;
+                }
                 let v = self.lower(rhs, env);
                 self.bind_lvalue(lhs, v, *span, env);
             }
             Stmt::Block(b) => self.exec_block(b, env),
             Stmt::Empty => {}
+            Stmt::For { span, .. } => {
+                self.bag.error(
+                    "E2016",
+                    *span,
+                    "for 循环未能展开（只能在常量边界的循环中使用）",
+                );
+            }
+            Stmt::Decl { span, .. } => {
+                if !self.in_function {
+                    self.bag.error(
+                        "E3006",
+                        *span,
+                        "局部声明只允许出现在 function 体内，always 块请直接使用模块级 wire/reg",
+                    );
+                }
+            }
             Stmt::If {
                 cond,
                 then,
@@ -1101,6 +1490,7 @@ impl<'a> Ctx<'a> {
                 width,
                 name: format!("{}_dff", name),
                 reset: None,
+                cell: None,
             });
             let vid = self.new_value(width, Driver::Gate(gi), Some(format!("{}_q", name)));
             self.env.insert(name.clone(), vid);
@@ -1178,10 +1568,75 @@ impl<'a> Ctx<'a> {
             },
             ExprKind::Int { width, .. } => (*width).max(1) as usize,
             ExprKind::Index(..) => 1,
-            ExprKind::Slice(_, hi, lo) => (*hi as usize).saturating_sub(*lo as usize) + 1,
+            ExprKind::Slice(_, hi, lo) => {
+                let h = literal_u32(hi).unwrap_or(0);
+                let l = literal_u32(lo).unwrap_or(0);
+                h.saturating_sub(l) as usize + 1
+            }
             ExprKind::Concat(parts) => parts.iter().map(|p| self.expr_width(p)).sum(),
             _ => 1,
         }
+    }
+}
+
+fn literal_u32(e: &Expr) -> Option<u32> {
+    match &e.kind {
+        ExprKind::Int { value, .. } => Some(*value as u32),
+        ExprKind::Unary(UnOp::Plus, inner) => literal_u32(inner),
+        ExprKind::Unary(UnOp::Neg, inner) => literal_u32(inner).map(|v| 0u32.wrapping_sub(v)),
+        ExprKind::Binary(op, a, b) => {
+            let x = literal_u32(a)? as u128;
+            let y = literal_u32(b)? as u128;
+            let v = match op {
+                BinOp::Add => x.checked_add(y)?,
+                BinOp::Sub => x.checked_sub(y)?,
+                BinOp::Mul => x.checked_mul(y)?,
+                _ => return None,
+            };
+            Some(v as u32)
+        }
+        _ => None,
+    }
+}
+
+/// 函数体内收集到的局部声明：`(名称, 位宽范围, 定义位置)`。
+/// Local declaration collected from a function body: `(name, width range, span)`.
+type LocalDecl = (String, Option<(u32, u32)>, Span);
+
+fn collect_decls_block(block: &Block, out: &mut Vec<LocalDecl>) {
+    for s in &block.stmts {
+        collect_decls_stmt(s, out);
+    }
+}
+
+fn collect_decls_stmt(stmt: &Stmt, out: &mut Vec<LocalDecl>) {
+    match stmt {
+        Stmt::Decl { width, name, span } => out.push((name.clone(), *width, *span)),
+        Stmt::If { then, els, .. } => {
+            collect_decls_block(then, out);
+            if let Some(e) = els {
+                collect_decls_block(e, out);
+            }
+        }
+        Stmt::Case { arms, .. } => {
+            for a in arms {
+                collect_decls_block(&a.body, out);
+            }
+        }
+        Stmt::Block(b) => collect_decls_block(b, out),
+        Stmt::For { body, .. } => collect_decls_block(body, out),
+        Stmt::Assign { .. } | Stmt::Empty => {}
+    }
+}
+
+fn item_span(item: &Item) -> Span {
+    match item {
+        Item::Wire { span, .. }
+        | Item::Assign { span, .. }
+        | Item::Always { span, .. }
+        | Item::Cell { span, .. }
+        | Item::LoopVar { span, .. }
+        | Item::For { span, .. } => *span,
     }
 }
 
@@ -1225,7 +1680,8 @@ fn collect_assigned_stmt(stmt: &Stmt, out: &mut Vec<String>) {
             }
         }
         Stmt::Block(b) => collect_assigned_block(b, out),
-        Stmt::Empty => {}
+        Stmt::For { body, .. } => collect_assigned_block(body, out),
+        Stmt::Decl { .. } | Stmt::Empty => {}
     }
 }
 

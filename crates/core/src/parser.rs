@@ -19,6 +19,10 @@ struct Parser<'a> {
     bag: &'a mut DiagBag,
 }
 
+/// `for` 头：`(循环变量, 初值)`、条件、`(步进变量, 步进式)`。
+/// Parsed `for` header: init, condition and step.
+type ForHeader = ((String, Expr), Expr, (String, Expr));
+
 impl<'a> Parser<'a> {
     // ---------- 基础访问 ----------
     fn cur(&self) -> &Token {
@@ -172,6 +176,7 @@ impl<'a> Parser<'a> {
         self.expect_punct("{");
 
         let mut items = Vec::new();
+        let mut functions = Vec::new();
         while !self.at_punct("}") && !self.at_eof() {
             match self.cur().kind.clone() {
                 TokKind::Kw(Kw::Wire) | TokKind::Kw(Kw::Reg) => {
@@ -194,6 +199,26 @@ impl<'a> Parser<'a> {
                         items.push(item);
                     }
                 }
+                TokKind::Kw(Kw::Function) => {
+                    if let Some(f) = self.parse_function() {
+                        if functions.iter().any(|x: &Function| x.name == f.name) {
+                            self.bag
+                                .error("E3001", f.span, format!("重复定义函数 `{}`", f.name));
+                        } else {
+                            functions.push(f);
+                        }
+                    }
+                }
+                TokKind::Kw(Kw::Integer) | TokKind::Kw(Kw::Genvar) => {
+                    if let Some(item) = self.parse_loopvar_decl() {
+                        items.push(item);
+                    }
+                }
+                TokKind::Kw(Kw::For) => {
+                    if let Some(item) = self.parse_module_for() {
+                        items.push(item);
+                    }
+                }
                 _ => {
                     self.error_here("E2001", "模块内期望声明或语句");
                     self.sync_item();
@@ -205,7 +230,135 @@ impl<'a> Parser<'a> {
             name,
             attrs,
             ports,
+            functions,
             items,
+            span,
+        })
+    }
+
+    /// `function [hi:lo] name(input [hi:lo] a, ...) { ... }`
+    fn parse_function(&mut self) -> Option<Function> {
+        let span = self.span();
+        self.bump(); // function
+        let ret_width = self.parse_optional_range();
+        let name = self.expect_ident()?;
+        self.expect_punct("(");
+        let mut inputs = Vec::new();
+        if !self.at_punct(")") {
+            loop {
+                if let Some(p) = self.parse_port() {
+                    if p.dir != Dir::Input {
+                        self.bag.error(
+                            "E2009",
+                            p.span,
+                            "函数参数只能是 input（函数没有 output 端口）",
+                        );
+                    }
+                    inputs.push(p);
+                }
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+        }
+        self.expect_punct(")");
+        let body = self.parse_block();
+        Some(Function {
+            name,
+            ret_width,
+            inputs,
+            body,
+            span,
+        })
+    }
+
+    /// `integer i, j;` / `genvar i;` — compile-time loop variables.
+    fn parse_loopvar_decl(&mut self) -> Option<Item> {
+        let span = self.span();
+        self.bump(); // integer / genvar
+        let mut names = Vec::new();
+        loop {
+            let name = self.expect_ident()?;
+            names.push(name);
+            if !self.eat_punct(",") {
+                break;
+            }
+        }
+        self.expect_punct(";");
+        Some(Item::LoopVar { names, span })
+    }
+
+    /// Parse the shared `for (i = init; cond; i = step)` header (without `for`).
+    fn parse_for_header(&mut self) -> Option<ForHeader> {
+        self.expect_punct("(");
+        // 允许 SystemVerilog 风格的 `for (integer i = 0; ...)`。
+        if self.at_kw(Kw::Integer) || self.at_kw(Kw::Genvar) {
+            self.bump();
+        }
+        let var = self.expect_ident()?;
+        self.expect_punct("=");
+        let init = self.parse_expr();
+        self.expect_punct(";");
+        let cond = self.parse_expr();
+        self.expect_punct(";");
+        let step_var = self.expect_ident()?;
+        self.expect_punct("=");
+        let step = self.parse_expr();
+        self.expect_punct(")");
+        Some(((var, init), cond, (step_var, step)))
+    }
+
+    /// `for (...) { assign ...; cell ...; }` at module level (generate-style).
+    fn parse_module_for(&mut self) -> Option<Item> {
+        let span = self.span();
+        self.bump(); // for
+        let (init, cond, step) = self.parse_for_header()?;
+        self.expect_punct("{");
+        let mut body = Vec::new();
+        while !self.at_punct("}") && !self.at_eof() {
+            match self.cur().kind.clone() {
+                TokKind::Kw(Kw::Wire) | TokKind::Kw(Kw::Reg) => {
+                    if let Some(item) = self.parse_decl() {
+                        body.push(item);
+                    }
+                }
+                TokKind::Kw(Kw::Assign) => {
+                    if let Some(item) = self.parse_assign_item() {
+                        body.push(item);
+                    }
+                }
+                TokKind::Kw(Kw::Always) => {
+                    if let Some(item) = self.parse_always() {
+                        body.push(item);
+                    }
+                }
+                TokKind::Kw(Kw::Cell) => {
+                    if let Some(item) = self.parse_cell() {
+                        body.push(item);
+                    }
+                }
+                TokKind::Kw(Kw::Integer) | TokKind::Kw(Kw::Genvar) => {
+                    if let Some(item) = self.parse_loopvar_decl() {
+                        body.push(item);
+                    }
+                }
+                TokKind::Kw(Kw::For) => {
+                    if let Some(item) = self.parse_module_for() {
+                        body.push(item);
+                    }
+                }
+                _ => {
+                    self.error_here("E2001", "for 循环体内期望声明或语句");
+                    self.sync_item();
+                }
+            }
+        }
+        self.expect_punct("}");
+        Some(Item::For {
+            init,
+            cond,
+            step,
+            body,
             span,
         })
     }
@@ -222,7 +375,7 @@ impl<'a> Parser<'a> {
             let mut args = Vec::new();
             if self.eat_punct("(") {
                 while !self.at_punct(")") && !self.at_eof() {
-                    let key = match self.expect_ident() {
+                    let key = match self.expect_attr_key() {
                         Some(k) => k,
                         None => break,
                     };
@@ -239,6 +392,25 @@ impl<'a> Parser<'a> {
             attrs.push(Attr { name, args, span });
         }
         attrs
+    }
+
+    /// 属性键允许与关键字同名（例如 `@redstone(output="seven_seg")`）。
+    /// Attribute keys may be keyword spellings such as `output`.
+    fn expect_attr_key(&mut self) -> Option<String> {
+        match self.cur().kind.clone() {
+            TokKind::Ident(s) => {
+                self.bump();
+                Some(s)
+            }
+            TokKind::Kw(k) => {
+                self.bump();
+                Some(k.as_str().to_string())
+            }
+            _ => {
+                self.error_here("E2002", "期望属性键");
+                None
+            }
+        }
     }
 
     fn parse_port(&mut self) -> Option<Port> {
@@ -428,11 +600,73 @@ impl<'a> Parser<'a> {
             return self.parse_case();
         }
         if self.at_kw(Kw::For) {
-            self.error_here("E2001", "MVP 暂不支持 for 循环，请改用静态展开或 case");
-            self.sync_stmt();
-            return Stmt::Empty;
+            return self.parse_for_stmt();
+        }
+        if self.at_kw(Kw::Reg) || self.at_kw(Kw::Wire) {
+            return self.parse_local_decl();
+        }
+        if self.at_kw(Kw::Integer) || self.at_kw(Kw::Genvar) {
+            let span = self.span();
+            self.bump();
+            let name = match self.expect_ident() {
+                Some(n) => n,
+                None => {
+                    self.sync_stmt();
+                    return Stmt::Empty;
+                }
+            };
+            self.expect_punct(";");
+            return Stmt::Decl {
+                width: Some((31, 0)),
+                name,
+                span,
+            };
         }
         self.parse_simple_stmt()
+    }
+
+    /// `for (i = 0; i < N; i = i + 1) stmt` inside a procedural block / function.
+    fn parse_for_stmt(&mut self) -> Stmt {
+        let span = self.span();
+        self.bump(); // for
+        let Some((init, cond, step)) = self.parse_for_header() else {
+            self.sync_stmt();
+            return Stmt::Empty;
+        };
+        let body = self.parse_stmt_or_block();
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            span,
+        }
+    }
+
+    /// 函数体内允许的局部声明：`reg [hi:lo] name;` / `wire [hi:lo] name;`
+    /// （`integer` 由 `parse_stmt` 处理）。初始化与 always 块内声明由语义阶段拒绝。
+    fn parse_local_decl(&mut self) -> Stmt {
+        let span = self.span();
+        self.bump(); // reg / wire
+        let width = self.parse_optional_range();
+        let name = match self.expect_ident() {
+            Some(n) => n,
+            None => {
+                self.sync_stmt();
+                return Stmt::Empty;
+            }
+        };
+        // 解析但不支持 `= init`：交给语义阶段报出清晰错误。
+        if self.eat_punct("=") {
+            let _ = self.parse_expr();
+            self.bag.error(
+                "E2009",
+                span,
+                format!("局部变量 `{}` 不支持声明时初始化，请另写赋值语句", name),
+            );
+        }
+        self.expect_punct(";");
+        Stmt::Decl { width, name, span }
     }
 
     fn parse_simple_stmt(&mut self) -> Stmt {
@@ -642,10 +876,8 @@ impl<'a> Parser<'a> {
             let first = self.parse_expr();
             if self.eat_punct(":") {
                 let second = self.parse_expr();
-                let hi = const_u32(&first).unwrap_or(0);
-                let lo = const_u32(&second).unwrap_or(0);
                 e = Expr {
-                    kind: ExprKind::Slice(Box::new(e), hi, lo),
+                    kind: ExprKind::Slice(Box::new(e), Box::new(first), Box::new(second)),
                     span,
                 };
             } else {
@@ -745,12 +977,5 @@ fn minimal_bits(v: u128) -> u32 {
         1
     } else {
         128 - v.leading_zeros()
-    }
-}
-
-fn const_u32(e: &Expr) -> Option<u32> {
-    match &e.kind {
-        ExprKind::Int { value, .. } => Some(*value as u32),
-        _ => None,
     }
 }

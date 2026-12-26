@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use redforge_core::physical::build::{build_report_with_strategy, LayoutStrategy};
+use redforge_core::physical::build::{build_report_with_options, LayoutStrategy};
 use redforge_core::project::ProjectFile;
 use redforge_core::{sim, ExportOptions};
 
@@ -446,9 +446,10 @@ fn tool_physical(root: &Path, args: &Value) -> Result<Value, String> {
         .get("layout")
         .and_then(Value::as_str)
         .map(LayoutStrategy::parse)
+        .or(analysis.net.options.layout)
         .unwrap_or_default();
     let started = Instant::now();
-    match build_report_with_strategy(design, strategy) {
+    match build_report_with_options(design, strategy, analysis.net.options.output) {
         Err(failure) => Ok(json!({
             "ok": false,
             "diags": diags,

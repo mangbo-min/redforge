@@ -14,6 +14,9 @@ pub enum BitOp {
     Or,
     Xor,
     Not,
+    Buf,
+    Nand,
+    Nor,
     Mux,
     Dff,
 }
@@ -25,6 +28,9 @@ impl BitOp {
             BitOp::Or => "or",
             BitOp::Xor => "xor",
             BitOp::Not => "not",
+            BitOp::Buf => "buf",
+            BitOp::Nand => "nand",
+            BitOp::Nor => "nor",
             BitOp::Mux => "mux",
             BitOp::Dff => "dff",
         }
@@ -32,7 +38,13 @@ impl BitOp {
 
     pub fn delay(self) -> u32 {
         match self {
-            BitOp::Not | BitOp::And | BitOp::Or | BitOp::Mux => 1,
+            BitOp::Not
+            | BitOp::And
+            | BitOp::Or
+            | BitOp::Buf
+            | BitOp::Nand
+            | BitOp::Nor
+            | BitOp::Mux => 1,
             BitOp::Xor => 2,
             BitOp::Dff => 1,
         }
@@ -64,6 +76,9 @@ pub struct BitGate {
     pub args: Vec<usize>,
     pub name: String,
     pub reset: Option<BitReset>,
+    /// 显式标准单元 ID；`None` 表示由映射器自动选择。
+    /// Explicit standard-cell ID; `None` lets the mapper choose.
+    pub cell: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -236,6 +251,7 @@ impl<'a> Blaster<'a> {
             args: vec![a],
             name: format!("not{}", gi),
             reset: None,
+            cell: None,
         });
         self.new_bit(BitDriver::Gate(gi))
     }
@@ -259,6 +275,7 @@ impl<'a> Blaster<'a> {
             args: vec![a, b],
             name: format!("and{}", gi),
             reset: None,
+            cell: None,
         });
         self.new_bit(BitDriver::Gate(gi))
     }
@@ -282,6 +299,7 @@ impl<'a> Blaster<'a> {
             args: vec![a, b],
             name: format!("or{}", gi),
             reset: None,
+            cell: None,
         });
         self.new_bit(BitDriver::Gate(gi))
     }
@@ -305,6 +323,75 @@ impl<'a> Blaster<'a> {
             args: vec![a, b],
             name: format!("xor{}", gi),
             reset: None,
+            cell: None,
+        });
+        self.new_bit(BitDriver::Gate(gi))
+    }
+
+    /// 与非门：常量折叠后写成 `BitOp::Nand`。
+    /// NAND with constant folding.
+    fn bnand(&mut self, a: usize, b: usize) -> usize {
+        if let (Some(x), Some(y)) = (self.bit_const(a), self.bit_const(b)) {
+            return self.const_bit(!(x && y));
+        }
+        if let Some(x) = self.bit_const(a) {
+            return if x {
+                self.bnot(b)
+            } else {
+                self.const_bit(true)
+            };
+        }
+        if let Some(y) = self.bit_const(b) {
+            return if y {
+                self.bnot(a)
+            } else {
+                self.const_bit(true)
+            };
+        }
+        if a == b {
+            return self.bnot(a);
+        }
+        let gi = self.design.gates.len();
+        self.design.gates.push(BitGate {
+            op: BitOp::Nand,
+            args: vec![a, b],
+            name: format!("nand{}", gi),
+            reset: None,
+            cell: None,
+        });
+        self.new_bit(BitDriver::Gate(gi))
+    }
+
+    /// 或非门：常量折叠后写成 `BitOp::Nor`。
+    /// NOR with constant folding.
+    fn bnor(&mut self, a: usize, b: usize) -> usize {
+        if let (Some(x), Some(y)) = (self.bit_const(a), self.bit_const(b)) {
+            return self.const_bit(!(x || y));
+        }
+        if let Some(x) = self.bit_const(a) {
+            return if x {
+                self.const_bit(false)
+            } else {
+                self.bnot(b)
+            };
+        }
+        if let Some(y) = self.bit_const(b) {
+            return if y {
+                self.const_bit(false)
+            } else {
+                self.bnot(a)
+            };
+        }
+        if a == b {
+            return self.bnot(a);
+        }
+        let gi = self.design.gates.len();
+        self.design.gates.push(BitGate {
+            op: BitOp::Nor,
+            args: vec![a, b],
+            name: format!("nor{}", gi),
+            reset: None,
+            cell: None,
         });
         self.new_bit(BitDriver::Gate(gi))
     }
@@ -322,6 +409,7 @@ impl<'a> Blaster<'a> {
             args: vec![sel, a, b],
             name: format!("mux{}", gi),
             reset: None,
+            cell: None,
         });
         self.new_bit(BitDriver::Gate(gi))
     }
@@ -362,18 +450,31 @@ impl<'a> Blaster<'a> {
     }
 
     fn blast_gate(&mut self, id: usize, gi: usize, width: usize) -> Vec<usize> {
-        let (op, args, gate_width, reset) = {
+        let (op, args, gate_width, reset, cell) = {
             let g = &self.net.gates[gi];
-            (g.op, g.args.clone(), g.width, g.reset.clone())
+            (
+                g.op,
+                g.args.clone(),
+                g.width,
+                g.reset.clone(),
+                g.cell.clone(),
+            )
         };
 
         if op == Op::Dff {
-            return self.blast_dff(id, gi, width, &args, reset);
+            return self.blast_dff(id, gi, width, &args, reset, cell.as_deref());
         }
 
         let arg_bits: Vec<Vec<usize>> = args.iter().map(|a| self.blast_word(*a, 1)).collect();
         let const_args: Vec<Option<u128>> = args.iter().map(|a| self.net.const_value(*a)).collect();
-        let out = self.apply(op, &arg_bits, &const_args, gate_width.max(width), gi);
+        let out = self.apply(
+            op,
+            &arg_bits,
+            &const_args,
+            gate_width.max(width),
+            gi,
+            cell.as_deref(),
+        );
         self.memo.insert(id, out.clone());
         out
     }
@@ -385,6 +486,7 @@ impl<'a> Blaster<'a> {
         width: usize,
         args: &[usize],
         reset: Option<crate::ir::Reset>,
+        cell: Option<&str>,
     ) -> Vec<usize> {
         // 先占位，保证 `q <= q` 这类自引用能正确回到寄存器输出。
         let mut out_bits = Vec::with_capacity(width);
@@ -396,6 +498,7 @@ impl<'a> Blaster<'a> {
                 args: Vec::new(),
                 name: format!("dff_{}", gi),
                 reset: None,
+                cell: cell.map(str::to_string),
             });
             gate_ids.push(gidx);
             out_bits.push(self.new_bit(BitDriver::Gate(gidx)));
@@ -442,21 +545,60 @@ impl<'a> Blaster<'a> {
         const_args: &[Option<u128>],
         width: usize,
         gi: usize,
+        cell: Option<&str>,
     ) -> Vec<usize> {
+        // 显式标准单元实例：不做常量折叠，直接生成对应的位级门并保留单元 ID，
+        // 映射阶段据此选择指定单元而不是按类型重新 pick。
+        if let Some(cid) = cell {
+            if let Some(bit_op) = direct_bit_op(op) {
+                let arg1 = args.first().and_then(|a| a.first()).copied();
+                let arg2 = args.get(1).and_then(|a| a.first()).copied();
+                let arg3 = args.get(2).and_then(|a| a.first()).copied();
+                let bit_args: Vec<usize> = match op {
+                    Op::Not | Op::Buf => vec![arg1.unwrap_or_else(|| self.const_bit(false))],
+                    Op::And | Op::Or | Op::Xor | Op::Nand | Op::Nor => {
+                        let a = arg1.unwrap_or_else(|| self.const_bit(false));
+                        let b = arg2.unwrap_or_else(|| self.const_bit(false));
+                        vec![a, b]
+                    }
+                    Op::Mux => vec![
+                        arg1.unwrap_or_else(|| self.const_bit(false)),
+                        arg2.unwrap_or_else(|| self.const_bit(false)),
+                        arg3.unwrap_or_else(|| self.const_bit(false)),
+                    ],
+                    _ => Vec::new(),
+                };
+                if bit_args.len() == bit_op_arity(bit_op) {
+                    let bgi = self.design.gates.len();
+                    self.design.gates.push(BitGate {
+                        op: bit_op,
+                        args: bit_args,
+                        name: format!("{}_{}", cid, gi),
+                        reset: None,
+                        cell: Some(cid.to_string()),
+                    });
+                    return vec![self.new_bit(BitDriver::Gate(bgi))];
+                }
+            }
+        }
         match op {
             Op::Not => {
                 let a = &args[0];
                 let out: Vec<usize> = a.iter().map(|x| self.bnot(*x)).collect();
                 self.fit(out, width)
             }
-            Op::And | Op::Or | Op::Xor => {
+            Op::Buf => self.fit(args[0].clone(), width),
+            Op::And | Op::Or | Op::Xor | Op::Nand | Op::Nor => {
                 let a = self.fit(args[0].clone(), width);
                 let b = self.fit(args[1].clone(), width);
                 (0..width)
                     .map(|i| match op {
                         Op::And => self.band(a[i], b[i]),
                         Op::Or => self.bor(a[i], b[i]),
-                        _ => self.bxor(a[i], b[i]),
+                        Op::Xor => self.bxor(a[i], b[i]),
+                        Op::Nand => self.bnand(a[i], b[i]),
+                        Op::Nor => self.bnor(a[i], b[i]),
+                        _ => unreachable!(),
                     })
                     .collect()
             }
@@ -686,5 +828,30 @@ impl<'a> Blaster<'a> {
             acc = self.add_bits(&acc, &partial, None, width);
         }
         acc
+    }
+}
+
+/// 把可直接对应标准单元的逻辑运算映射成单个位级门。
+/// Map a word-level op that corresponds to a single standard cell.
+fn direct_bit_op(op: Op) -> Option<BitOp> {
+    match op {
+        Op::Not => Some(BitOp::Not),
+        Op::Buf => Some(BitOp::Buf),
+        Op::And => Some(BitOp::And),
+        Op::Or => Some(BitOp::Or),
+        Op::Xor => Some(BitOp::Xor),
+        Op::Nand => Some(BitOp::Nand),
+        Op::Nor => Some(BitOp::Nor),
+        Op::Mux => Some(BitOp::Mux),
+        _ => None,
+    }
+}
+
+fn bit_op_arity(op: BitOp) -> usize {
+    match op {
+        BitOp::Not | BitOp::Buf => 1,
+        BitOp::And | BitOp::Or | BitOp::Xor | BitOp::Nand | BitOp::Nor => 2,
+        BitOp::Mux => 3,
+        BitOp::Dff => 2,
     }
 }

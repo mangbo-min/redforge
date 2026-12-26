@@ -350,8 +350,8 @@ impl<'a> Lowerer<'a> {
             args.push(self.signal_of_bit(*id)?);
         }
         let arity = match gate.op {
-            BitOp::Not => 1,
-            BitOp::And | BitOp::Or | BitOp::Xor => 2,
+            BitOp::Not | BitOp::Buf => 1,
+            BitOp::And | BitOp::Or | BitOp::Xor | BitOp::Nand | BitOp::Nor => 2,
             BitOp::Mux => 3,
             BitOp::Dff => 2,
         };
@@ -365,6 +365,14 @@ impl<'a> Lowerer<'a> {
         }
         let sig = match gate.op {
             BitOp::Not => self.nand(args[0], args[0]),
+            BitOp::Buf => args[0],
+            BitOp::Nand => self.nand(args[0], args[1]),
+            BitOp::Nor => {
+                let na = self.nand(args[0], args[0]);
+                let nb = self.nand(args[1], args[1]);
+                let or = self.nand(na, nb);
+                self.nand(or, or)
+            }
             BitOp::And => {
                 let t = self.nand(args[0], args[1]);
                 self.nand(t, t)
@@ -684,10 +692,17 @@ impl LayoutStrategy {
 
     /// 解析 Studio / CLI 传来的策略名；未知值回退到自动。
     pub fn parse(value: &str) -> Self {
+        Self::parse_checked(value).unwrap_or(LayoutStrategy::Auto)
+    }
+
+    /// 严格解析策略名；未知值返回 `None`（用于 `@redstone(layout=...)` 校验）。
+    /// Strict parser returning `None` for unknown values.
+    pub fn parse_checked(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "layered" | "layer" => LayoutStrategy::Layered,
-            "linear" | "folded" => LayoutStrategy::Linear,
-            _ => LayoutStrategy::Auto,
+            "auto" => Some(LayoutStrategy::Auto),
+            "layered" | "layer" => Some(LayoutStrategy::Layered),
+            "linear" | "folded" => Some(LayoutStrategy::Linear),
+            _ => None,
         }
     }
 }
@@ -752,8 +767,20 @@ pub fn build_report_with_strategy(
     design: &BitDesign,
     strategy: LayoutStrategy,
 ) -> Result<Built, BuildFailure> {
+    build_report_with_options(design, strategy, None)
+}
+
+/// 按显式布局策略与可选输出夹具覆盖构建（`@redstone(output=...)` / 命令行参数）。
+/// `output_override = None` 时按网表自动选择夹具。
+/// Build with an explicit layout strategy and optional output-fixture override.
+pub fn build_report_with_options(
+    design: &BitDesign,
+    strategy: LayoutStrategy,
+    output_override: Option<OutputStyle>,
+) -> Result<Built, BuildFailure> {
     let net = lower_to_nand(design).map_err(BuildFailure::from_error)?;
-    build_net_report_with_strategy(&net, detect_output_style(&net), strategy)
+    let style = output_override.unwrap_or_else(|| detect_output_style(&net));
+    build_net_report_with_strategy(&net, style, strategy)
 }
 
 /// 自动选择输出夹具时，七段布局允许的最大 NAND 门数。

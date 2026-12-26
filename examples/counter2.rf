@@ -1,0 +1,17 @@
+// 示例：2 位同步二进制计数器（同步复位）
+// 每个 clk 上升沿：rst=1 时清零，否则加 1（00 → 01 → 10 → 11 → 00）。
+// 兼作复位/反馈轨布线边界的回归设计（见 docs/adr/0011）。
+module counter2 (
+  input        clk,
+  input        rst,
+  output [1:0] q
+) {
+  reg [1:0] r;
+
+  always @(posedge clk) {
+    if (rst) r <= 2'b00;
+    else r <= r + 2'b01;
+  }
+
+  assign q = r;
+}

@@ -1,0 +1,19 @@
+// 示例：用标准单元实例直接搭建 1 位全加器
+// 展示 `cell <单元 ID> <实例名>(.端口(信号), ...);` 语法与 rs_* 内置单元。
+module stdcell_full_adder (
+  input  a,
+  input  b,
+  input  cin,
+  output sum,
+  output cout
+) {
+  wire axb;
+  wire ab;
+  wire cin_axb;
+
+  cell rs_xor2 u_x1(.a(a), .b(b), .y(axb));
+  cell rs_xor2 u_x2(.a(axb), .b(cin), .y(sum));
+  cell rs_and2 u_a1(.a(a), .b(b), .y(ab));
+  cell rs_and2 u_a2(.a(axb), .b(cin), .y(cin_axb));
+  cell rs_or2  u_o1(.a(ab), .b(cin_axb), .y(cout));
+}

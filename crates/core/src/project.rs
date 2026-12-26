@@ -12,7 +12,7 @@ use crate::compile_source;
 use crate::diag::DiagBag;
 use crate::ir::Netlist;
 use crate::layout::{layout, report_layout_errors, Layout};
-use crate::map::{map as tech_map, MappedDesign};
+use crate::map::{map_with_style as tech_map, MappedDesign};
 
 /// 工程里的一个源文件。`name` 是给用户看的相对路径，不参与编译语义。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,7 +123,8 @@ pub fn synthesize(
     let (_, net, mut bag, map) = compile(files, top);
     let design = blast(&net, &mut bag);
     let lib = Library::embedded();
-    let mapped = tech_map(&design, &lib, &mut bag);
+    let style = net.options.style.clone();
+    let mapped = tech_map(&design, &lib, style.as_deref(), &mut bag);
     (net, design, mapped, bag, map)
 }
 

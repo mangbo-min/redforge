@@ -20,7 +20,7 @@ use std::fs;
 use std::path::Path;
 
 use redforge_core::bitblast::blast;
-use redforge_core::physical::build::{build, lower_to_nand, NandNetlist};
+use redforge_core::physical::build::{lower_to_nand, NandNetlist};
 use redforge_core::{compile_source, ExportOptions};
 
 /// 把端口名和位号拼成 spec 里唯一的键，例如 `a[0]`、`cout`。
@@ -113,13 +113,20 @@ fn main() {
         redforge_core::physical::build::build_net(&nand)
     } else if let Ok(layout) = env::var("RF_LAYOUT") {
         // 诊断/复现用：强制一种布局策略（`auto` / `layered` / `linear`）。
-        redforge_core::physical::build::build_report_with_strategy(
+        let strategy = redforge_core::physical::build::LayoutStrategy::parse(&layout);
+        redforge_core::physical::build::build_report_with_options(
             &design,
-            redforge_core::physical::build::LayoutStrategy::parse(&layout),
+            strategy,
+            net_ir.options.output,
         )
         .map_err(|failure| fail(format!("物理构建失败: {}", failure.error)))
     } else {
-        build(&design)
+        redforge_core::physical::build::build_report_with_options(
+            &design,
+            net_ir.options.layout.unwrap_or_default(),
+            net_ir.options.output,
+        )
+        .map_err(|failure| fail(format!("物理构建失败: {}", failure.error)))
     }
     .unwrap_or_else(|e| fail(format!("物理构建失败: {e}")));
 

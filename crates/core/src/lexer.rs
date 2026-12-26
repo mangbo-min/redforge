@@ -24,6 +24,9 @@ pub enum Kw {
     Or,
     Xor,
     Not,
+    Function,
+    Integer,
+    Genvar,
 }
 
 impl Kw {
@@ -49,6 +52,9 @@ impl Kw {
             Kw::Or => "or",
             Kw::Xor => "xor",
             Kw::Not => "not",
+            Kw::Function => "function",
+            Kw::Integer => "integer",
+            Kw::Genvar => "genvar",
         }
     }
 
@@ -74,6 +80,9 @@ impl Kw {
             "or" => Kw::Or,
             "xor" => Kw::Xor,
             "not" => Kw::Not,
+            "function" => Kw::Function,
+            "integer" => Kw::Integer,
+            "genvar" => Kw::Genvar,
             _ => return None,
         })
     }

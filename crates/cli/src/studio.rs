@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 
 use redforge_core::ir::{Direction, Netlist};
 use redforge_core::physical::build::{
-    build_report_with_strategy, BuildAttempt, BuildError, BuildFailure, Built, LayoutStrategy,
+    build_report_with_options, BuildAttempt, BuildError, BuildFailure, Built, LayoutStrategy,
 };
 use redforge_core::physical::PhysicalBlock;
 use redforge_core::physical::PhysicalGrid;
@@ -575,14 +575,16 @@ fn physical_response(request: &Request, root: &Path) -> Response {
             }),
         );
     };
+    // 优先级：Studio 显式 layout 参数 > @redstone(layout=...) > 自动默认。
     let strategy = body
         .layout
         .as_deref()
         .map(LayoutStrategy::parse)
+        .or(analysis.net.options.layout)
         .unwrap_or_default();
 
     let build_started = Instant::now();
-    match build_report_with_strategy(design, strategy) {
+    match build_report_with_options(design, strategy, analysis.net.options.output) {
         Err(failure) => json_response(
             200,
             &json!({

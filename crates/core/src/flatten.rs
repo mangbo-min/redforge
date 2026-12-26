@@ -34,6 +34,7 @@ fn flatten_module(
 ) -> Module {
     stack.push(module.name.clone());
     let mut items = Vec::new();
+    let mut functions = module.functions.clone();
     for item in &module.items {
         if let Item::Cell {
             ty,
@@ -53,7 +54,9 @@ fn flatten_module(
                     continue;
                 }
                 let flat = flatten_module(modules, child, stack, bag);
-                items.extend(inline_instance(&flat, name, conns, *span, bag));
+                let (child_items, child_fns) = inline_instance(&flat, name, conns, *span, bag);
+                items.extend(child_items);
+                functions.extend(child_fns);
                 continue;
             }
         }
@@ -65,6 +68,7 @@ fn flatten_module(
         name: module.name.clone(),
         attrs: module.attrs.clone(),
         ports: module.ports.clone(),
+        functions,
         items,
         span: module.span,
     }
@@ -76,7 +80,7 @@ fn inline_instance(
     conns: &[(String, Expr)],
     span: Span,
     bag: &mut DiagBag,
-) -> Vec<Item> {
+) -> (Vec<Item>, Vec<Function>) {
     let prefix = format!("{instance}__");
     let conn_map: HashMap<&str, &Expr> = conns
         .iter()
@@ -160,9 +164,10 @@ fn inline_instance(
 
     let mut rewriter = Rewriter {
         subst,
-        prefix,
+        prefix: prefix.clone(),
         span,
         bag,
+        locals: HashSet::new(),
     };
 
     let mut items = wires;
@@ -171,7 +176,63 @@ fn inline_instance(
         items.extend(rewriter.item(item));
     }
     items.extend(outputs);
-    items
+
+    // 函数是模块作用域的：实例化后函数名与函数体内引用到的模块信号都要带前缀，
+    // 形参、函数名返回值、局部变量保持原名（它们在调用点有独立的局部环境）。
+    let mut functions = Vec::new();
+    for f in &child.functions {
+        let mut locals: HashSet<String> = HashSet::new();
+        // 函数名本身是返回值变量，实例化后要随函数名一起加前缀。
+        for p in &f.inputs {
+            locals.insert(p.name.clone());
+        }
+        collect_decl_names_block(&f.body, &mut locals);
+        let fn_rewriter = Rewriter {
+            subst: HashMap::new(),
+            prefix: prefix.clone(),
+            span,
+            bag: &mut *rewriter.bag,
+            locals,
+        };
+        functions.push(Function {
+            name: format!("{}{}", prefix, f.name),
+            ret_width: f.ret_width,
+            inputs: f.inputs.clone(),
+            body: fn_rewriter.block(&f.body),
+            span: f.span,
+        });
+    }
+    (items, functions)
+}
+
+/// 收集函数体内声明的局部变量名（用于判断哪些标识符不加实例前缀）。
+/// Collect names declared inside a function body (left unprefixed when inlining).
+fn collect_decl_names_block(block: &Block, out: &mut HashSet<String>) {
+    for stmt in &block.stmts {
+        collect_decl_names_stmt(stmt, out);
+    }
+}
+
+fn collect_decl_names_stmt(stmt: &Stmt, out: &mut HashSet<String>) {
+    match stmt {
+        Stmt::Decl { name, .. } => {
+            out.insert(name.clone());
+        }
+        Stmt::If { then, els, .. } => {
+            collect_decl_names_block(then, out);
+            if let Some(e) = els {
+                collect_decl_names_block(e, out);
+            }
+        }
+        Stmt::Case { arms, .. } => {
+            for arm in arms {
+                collect_decl_names_block(&arm.body, out);
+            }
+        }
+        Stmt::Block(b) => collect_decl_names_block(b, out),
+        Stmt::For { body, .. } => collect_decl_names_block(body, out),
+        Stmt::Assign { .. } | Stmt::Empty => {}
+    }
 }
 
 struct Rewriter<'a> {
@@ -179,10 +240,15 @@ struct Rewriter<'a> {
     prefix: String,
     span: Span,
     bag: &'a mut DiagBag,
+    /// Function-local identifiers that must not be prefixed.
+    locals: HashSet<String>,
 }
 
 impl Rewriter<'_> {
     fn name(&self, name: &str) -> Expr {
+        if self.locals.contains(name) {
+            return Expr::ident(name, self.span);
+        }
         match self.subst.get(name) {
             Some(expr) => expr.clone(),
             None => Expr::ident(format!("{}{}", self.prefix, name), self.span),
@@ -212,9 +278,14 @@ impl Rewriter<'_> {
             ExprKind::Index(base, index) => {
                 ExprKind::Index(Box::new(self.expr(base)), Box::new(self.expr(index)))
             }
-            ExprKind::Slice(base, hi, lo) => ExprKind::Slice(Box::new(self.expr(base)), *hi, *lo),
+            ExprKind::Slice(base, hi, lo) => ExprKind::Slice(
+                Box::new(self.expr(base)),
+                Box::new(self.expr(hi)),
+                Box::new(self.expr(lo)),
+            ),
             ExprKind::Call(name, args) => ExprKind::Call(
-                name.clone(),
+                // Functions are module-scoped; a child module's functions get the prefix.
+                format!("{}{}", self.prefix, name),
                 args.iter().map(|arg| self.expr(arg)).collect(),
             ),
         };
@@ -268,6 +339,24 @@ impl Rewriter<'_> {
             },
             Stmt::Block(block) => Stmt::Block(self.block(block)),
             Stmt::Empty => Stmt::Empty,
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+                span,
+            } => Stmt::For {
+                init: (init.0.clone(), self.expr(&init.1)),
+                cond: self.expr(cond),
+                step: (step.0.clone(), self.expr(&step.1)),
+                body: self.block(body),
+                span: *span,
+            },
+            Stmt::Decl { width, name, span } => Stmt::Decl {
+                width: *width,
+                name: name.clone(),
+                span: *span,
+            },
         }
     }
 
@@ -342,6 +431,23 @@ impl Rewriter<'_> {
                     .iter()
                     .map(|(key, value)| (key.clone(), self.expr(value)))
                     .collect(),
+                span: *span,
+            }],
+            Item::LoopVar { names, span } => vec![Item::LoopVar {
+                names: names.clone(),
+                span: *span,
+            }],
+            Item::For {
+                init,
+                cond,
+                step,
+                body,
+                span,
+            } => vec![Item::For {
+                init: (init.0.clone(), self.expr(&init.1)),
+                cond: self.expr(cond),
+                step: (step.0.clone(), self.expr(&step.1)),
+                body: body.iter().flat_map(|i| self.item(i)).collect(),
                 span: *span,
             }],
         }

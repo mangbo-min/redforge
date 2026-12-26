@@ -1,0 +1,9 @@
+// 示例：用内置 rs_dff 标准单元搭建带异步高有效复位的 D 触发器
+module stdcell_dff (
+  input  d,
+  input  clk,
+  input  rst,
+  output q
+) {
+  cell rs_dff u_dff(.d(d), .clk(clk), .rst(rst), .q(q));
+}

@@ -7,7 +7,24 @@ pub struct Module {
     pub name: String,
     pub attrs: Vec<Attr>,
     pub ports: Vec<Port>,
+    /// Module-scoped combinational functions (`function ... { ... }`).
+    pub functions: Vec<Function>,
     pub items: Vec<Item>,
+    pub span: Span,
+}
+
+/// 组合函数声明。语法：
+/// `function [hi:lo] name(input [hi:lo] a, ...) { reg ...; ... name = expr; }`
+///
+/// 函数只做组合逻辑内联展开，不支持递归、时序语句或模块级函数。
+/// Combinational function declaration; inlined at every call site.
+#[derive(Debug, Clone)]
+pub struct Function {
+    pub name: String,
+    /// 返回值的位宽范围；缺省为 1 位。
+    pub ret_width: Option<(u32, u32)>,
+    pub inputs: Vec<Port>,
+    pub body: Block,
     pub span: Span,
 }
 
@@ -90,6 +107,21 @@ pub enum Item {
         conns: Vec<(String, Expr)>,
         span: Span,
     },
+    /// Compile-time loop variable declaration (`integer i;` / `genvar i;`).
+    /// Consumed by the unroll pass; never becomes a hardware signal.
+    LoopVar {
+        names: Vec<String>,
+        span: Span,
+    },
+    /// Module-level generate-style loop: repeats `assets` for constant bounds.
+    /// `for (i = 0; i < N; i = i + 1) { assign ...; cell ...; }`
+    For {
+        init: (String, Expr),
+        cond: Expr,
+        step: (String, Expr),
+        body: Vec<Item>,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +163,20 @@ pub enum Stmt {
     },
     Block(Block),
     Empty,
+    /// Compile-time `for` loop inside a procedural block or function body.
+    For {
+        init: (String, Expr),
+        cond: Expr,
+        step: (String, Expr),
+        body: Block,
+        span: Span,
+    },
+    /// Local variable declaration; only legal at the top level of a function body.
+    Decl {
+        width: Option<(u32, u32)>,
+        name: String,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -148,14 +194,18 @@ pub struct Expr {
 #[derive(Debug, Clone)]
 pub enum ExprKind {
     Ident(String),
-    Int { width: u32, value: u128 },
+    Int {
+        width: u32,
+        value: u128,
+    },
     Str(String),
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
     Concat(Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
-    Slice(Box<Expr>, u32, u32),
+    /// `base[hi:lo]`; bounds are constant expressions evaluated during elaboration.
+    Slice(Box<Expr>, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
 }
 

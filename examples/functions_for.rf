@@ -1,0 +1,19 @@
+// 示例：组合函数内联 + 编译期 for 循环
+// y = (a + b) ^ a，逐位用模块级 for 生成。
+module functions_for (
+  input  [3:0] a,
+  input  [3:0] b,
+  output [3:0] y
+) {
+  function [3:0] add4(input [3:0] x, input [3:0] z) {
+    add4 = x + z;
+  }
+
+  wire [3:0] p;
+  assign p = add4(a, b);
+
+  genvar i;
+  for (i = 0; i < 4; i = i + 1) {
+    assign y[i] = p[i] ^ a[i];
+  }
+}

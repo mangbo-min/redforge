@@ -28,7 +28,7 @@ use std::time::Instant;
 
 use redforge_core::diag::Diag;
 use redforge_core::ir::Direction;
-use redforge_core::physical::build::{build_report_with_strategy, lower_to_nand, LayoutStrategy};
+use redforge_core::physical::build::{build_report_with_options, lower_to_nand, LayoutStrategy};
 use redforge_core::project::{self, FileMap, ProjectFile};
 use redforge_core::{
     blast, export_litematic, export_sponge, ExportOptions, Layout, Level, MappedDesign, Netlist,
@@ -326,7 +326,11 @@ fn run_physical(
         }
     };
 
-    let strategy = layout.map(LayoutStrategy::parse).unwrap_or_default();
+    // 优先级：命令行显式 --layout > 模块 @redstone(layout=...) > 自动默认。
+    let strategy = layout
+        .map(LayoutStrategy::parse)
+        .or(net.options.layout)
+        .unwrap_or_default();
 
     println!(
         "[physical] {} 位级门 → {} NAND{}，布局策略 {}，开始自动布局布线（大板可能需要数分钟，请稍候）…",
@@ -340,7 +344,7 @@ fn run_physical(
         strategy.name()
     );
     let route_start = Instant::now();
-    let built = match build_report_with_strategy(&design, strategy) {
+    let built = match build_report_with_options(&design, strategy, net.options.output) {
         Ok(b) => b,
         Err(failure) => {
             eprintln!("物理构建失败: {}", failure.error);

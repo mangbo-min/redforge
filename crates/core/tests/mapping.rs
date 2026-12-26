@@ -52,6 +52,9 @@ fn eval_outputs(design: &BitDesign, inputs: &[(&str, u128)]) -> Vec<(String, u12
                     BitOp::Or => a(0) || a(1),
                     BitOp::Xor => a(0) ^ a(1),
                     BitOp::Not => !a(0),
+                    BitOp::Buf => a(0),
+                    BitOp::Nand => !(a(0) && a(1)),
+                    BitOp::Nor => !(a(0) || a(1)),
                     BitOp::Mux => {
                         if a(0) {
                             a(1)

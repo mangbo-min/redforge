@@ -46,6 +46,9 @@ pub fn kind_of(op: BitOp) -> CellKind {
         BitOp::Or => CellKind::Or2,
         BitOp::Xor => CellKind::Xor2,
         BitOp::Not => CellKind::Not,
+        BitOp::Buf => CellKind::Buf,
+        BitOp::Nand => CellKind::Nand2,
+        BitOp::Nor => CellKind::Nor2,
         BitOp::Mux => CellKind::Mux2,
         BitOp::Dff => CellKind::Dff,
     }
@@ -53,6 +56,17 @@ pub fn kind_of(op: BitOp) -> CellKind {
 
 /// 执行技术映射。缺失对应单元时记录 E5100 并跳过该门。
 pub fn map(design: &BitDesign, lib: &Library, bag: &mut DiagBag) -> MappedDesign {
+    map_with_style(design, lib, None, bag)
+}
+
+/// 按 `@redstone(style=...)` 指定风格映射；`None` 使用库默认单元。
+/// Technology map with an optional style from `@redstone(style=...)`.
+pub fn map_with_style(
+    design: &BitDesign,
+    lib: &Library,
+    style: Option<&str>,
+    bag: &mut DiagBag,
+) -> MappedDesign {
     let mut out = MappedDesign {
         name: design.name.clone(),
         inputs: design
@@ -80,17 +94,47 @@ pub fn map(design: &BitDesign, lib: &Library, bag: &mut DiagBag) -> MappedDesign
 
     for (gi, g) in design.gates.iter().enumerate() {
         let kind = kind_of(g.op);
-        let cell = match lib.pick(kind) {
-            Some(c) => c,
-            None => {
-                *out.stats.missing_kinds.entry(kind.as_str()).or_insert(0) += 1;
-                bag.error(
-                    "E5100",
-                    Span::synthetic(),
-                    format!("单元库缺少 `{}` 类型（门 {}）", kind.as_str(), g.name),
-                );
-                continue;
-            }
+        // 显式 `cell <id> ...` 实例必须使用指定的单元 ID，而不是按类型重新 pick。
+        let explicit = g.cell.as_deref();
+        let cell: Option<&crate::cells::CellDef> = match explicit {
+            Some(id) => match lib.cells.iter().find(|c| c.id == id) {
+                Some(c) if c.kind == kind => Some(c),
+                Some(c) => {
+                    bag.error(
+                        "E5111",
+                        Span::synthetic(),
+                        format!(
+                            "显式单元 `{}` 的类型 `{}` 与逻辑运算 `{}` 不符（门 {}）",
+                            id,
+                            c.kind.as_str(),
+                            kind.as_str(),
+                            g.name
+                        ),
+                    );
+                    continue;
+                }
+                None => {
+                    bag.error(
+                        "E5110",
+                        Span::synthetic(),
+                        format!("显式单元 `{}` 不在当前单元库中（门 {}）", id, g.name),
+                    );
+                    continue;
+                }
+            },
+            None => match style {
+                Some(s) => lib.pick_style(kind, s),
+                None => lib.pick(kind),
+            },
+        };
+        let Some(cell) = cell else {
+            *out.stats.missing_kinds.entry(kind.as_str()).or_insert(0) += 1;
+            bag.error(
+                "E5100",
+                Span::synthetic(),
+                format!("单元库缺少 `{}` 类型（门 {}）", kind.as_str(), g.name),
+            );
+            continue;
         };
 
         let mut inputs = Vec::new();
@@ -122,16 +166,16 @@ pub fn map(design: &BitDesign, lib: &Library, bag: &mut DiagBag) -> MappedDesign
 
     out.stats.cell_count = out.instances.len();
     out.stats.dff_count = design.dff_count();
-    out.stats.depth = mapped_depth(design, lib);
+    out.stats.depth = mapped_depth(design, lib, style);
     out
 }
 
 /// 用单元库延迟计算组合深度（寄存器输出为 0）。
-fn mapped_depth(design: &BitDesign, lib: &Library) -> u32 {
+fn mapped_depth(design: &BitDesign, lib: &Library, style: Option<&str>) -> u32 {
     let mut memo: Vec<Option<u32>> = vec![None; design.bits.len()];
     let mut visiting = vec![false; design.bits.len()];
     for i in 0..design.bits.len() {
-        depth_of(design, lib, i, &mut memo, &mut visiting);
+        depth_of(design, lib, style, i, &mut memo, &mut visiting);
     }
     memo.into_iter().flatten().max().unwrap_or(0)
 }
@@ -139,6 +183,7 @@ fn mapped_depth(design: &BitDesign, lib: &Library) -> u32 {
 fn depth_of(
     design: &BitDesign,
     lib: &Library,
+    style: Option<&str>,
     id: usize,
     memo: &mut Vec<Option<u32>>,
     visiting: &mut Vec<bool>,
@@ -157,13 +202,22 @@ fn depth_of(
             if g.op == BitOp::Dff {
                 0
             } else {
-                let delay = lib
-                    .pick(kind_of(g.op))
+                let explicit_cell = g
+                    .cell
+                    .as_deref()
+                    .and_then(|id| lib.cells.iter().find(|c| c.id == id));
+                let delay = match explicit_cell {
+                    Some(c) => c.delay,
+                    None => match style {
+                        Some(s) => lib.pick_style(kind_of(g.op), s),
+                        None => lib.pick(kind_of(g.op)),
+                    }
                     .map(|c| c.delay)
-                    .unwrap_or_else(|| g.op.delay());
+                    .unwrap_or_else(|| g.op.delay()),
+                };
                 g.args
                     .iter()
-                    .map(|a| depth_of(design, lib, *a, memo, visiting))
+                    .map(|a| depth_of(design, lib, style, *a, memo, visiting))
                     .max()
                     .unwrap_or(0)
                     + delay

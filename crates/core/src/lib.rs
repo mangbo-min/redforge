@@ -1,7 +1,11 @@
 //! RedForge 核心库。
 //!
-//! 流水线：源码 → 词法 → 语法(AST) → 语义检查 → 网表 IR → 位级展开 → 标准单元映射
-//! → 布局布线 → `.litematic` / `.schem` 结构导出。仿真尚未实现。
+//! 流水线：源码 → 词法 → 语法(AST) → 编译期 `for` 展开与模块内联 → 语义检查 → 网表 IR
+//! → 位级展开 → 标准单元映射 → 布局布线 → `.litematic` / `.schem` 结构导出 → 逐 tick 仿真。
+//!
+//! Pipeline: lex → parse → compile-time `for` unrolling and module flattening →
+//! elaboration → netlist IR → bit-blasting → cell mapping → placement/routing →
+//! `.litematic` / `.schem` export → tick-level simulation.
 
 pub mod ast;
 pub mod bitblast;
@@ -15,10 +19,12 @@ pub mod layout;
 pub mod lexer;
 pub mod map;
 pub mod nbt;
+pub mod options;
 pub mod parser;
 pub mod physical;
 pub mod project;
 pub mod sim;
+pub mod unroll;
 
 pub use bitblast::{blast, BitDesign};
 pub use cells::{CellDef, CellKind, Library};
@@ -48,7 +54,8 @@ pub fn synthesize(src: &str, top: Option<&str>) -> (Netlist, BitDesign, MappedDe
     let (_, net, mut bag) = compile_source(src, top);
     let design = blast(&net, &mut bag);
     let lib = Library::embedded();
-    let mapped = map(&design, &lib, &mut bag);
+    let style = net.options.style.clone();
+    let mapped = map::map_with_style(&design, &lib, style.as_deref(), &mut bag);
     (net, design, mapped, bag)
 }
 

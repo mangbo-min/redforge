@@ -11,6 +11,9 @@ pub enum Op {
     Or,
     Xor,
     Not,
+    Buf,
+    Nand,
+    Nor,
     Add,
     Sub,
     Mul,
@@ -40,6 +43,9 @@ impl Op {
             Op::Or => "or",
             Op::Xor => "xor",
             Op::Not => "not",
+            Op::Buf => "buf",
+            Op::Nand => "nand",
+            Op::Nor => "nor",
             Op::Add => "add",
             Op::Sub => "sub",
             Op::Mul => "mul",
@@ -67,7 +73,15 @@ impl Op {
     pub fn delay(self) -> u32 {
         match self {
             Op::Concat | Op::Slice(..) => 0,
-            Op::Not | Op::And | Op::Or | Op::Xor | Op::Mux | Op::LogNot => 1,
+            Op::Not
+            | Op::Buf
+            | Op::Nand
+            | Op::Nor
+            | Op::And
+            | Op::Or
+            | Op::Xor
+            | Op::Mux
+            | Op::LogNot => 1,
             Op::Add
             | Op::Sub
             | Op::Shl
@@ -122,6 +136,9 @@ pub struct Gate {
     pub width: usize,
     pub name: String,
     pub reset: Option<Reset>,
+    /// 显式实例化的标准单元 ID（`cell rs_nand2 u(...)`）；`None` 表示由映射器自动选择。
+    /// Explicit standard-cell ID requested by source code; `None` lets the mapper pick.
+    pub cell: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -132,12 +149,27 @@ pub struct PortInfo {
     pub value: usize,
 }
 
+/// `@redstone(...)` 模块属性解析后的行为选项。
+///
+/// `None` 表示源码没有指定，由调用方按默认规则处理（例如自动选择输出夹具/布局）。
+/// Resolved module attributes; `None` means "not specified, use automatic defaults".
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RedstoneOptions {
+    /// 标准单元风格：`compact` / `readable`（传给 `Library::pick_style`）。
+    pub style: Option<String>,
+    /// 输出夹具：`columns` / `seven_seg`。
+    pub output: Option<crate::physical::build::OutputStyle>,
+    /// 默认物理布局策略：`auto` / `layered` / `linear`。
+    pub layout: Option<crate::physical::build::LayoutStrategy>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Netlist {
     pub name: String,
     pub ports: Vec<PortInfo>,
     pub values: Vec<Value>,
     pub gates: Vec<Gate>,
+    pub options: RedstoneOptions,
 }
 
 impl Netlist {
