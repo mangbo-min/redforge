@@ -328,6 +328,9 @@ struct DotMatrixRequest {
     /// 显式 `x,y,z` 粘贴原点；缺省取 `RF_SPEC_ORIGIN` 或默认值。
     #[serde(default)]
     origin: Option<String>,
+    /// 可选：内置 64 字符 8×8 字库文本，追加文本页用例到 spec（8×8 / 16×16）。
+    #[serde(default)]
+    text: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -646,6 +649,12 @@ fn dot_matrix_response(request: &Request, root: &Path) -> Response {
         Ok(origin) => origin,
         Err(error) => return json_response(200, &json!({ "ok": false, "error": error })),
     };
+    let text = body.text.as_deref();
+    if let Some(text) = text {
+        if let Err(error) = crate::dot_matrix::validate_text(size, text) {
+            return json_response(200, &json!({ "ok": false, "error": error }));
+        }
+    }
     let started = Instant::now();
     let matrix = match crate::dot_matrix::build(size) {
         Ok(matrix) => matrix,
@@ -655,6 +664,13 @@ fn dot_matrix_response(request: &Request, root: &Path) -> Response {
     let info = crate::dot_matrix::info_json(&matrix, size, build_ms);
     let ports = crate::dot_matrix::ports_json(&matrix);
     let layers = grid_layers_json(&matrix.grid);
+    let font = match text {
+        Some(text) => match crate::dot_matrix::font_json(matrix.rows, matrix.cols, text) {
+            Ok(font) => font,
+            Err(error) => return json_response(200, &json!({ "ok": false, "error": error })),
+        },
+        None => Value::Null,
+    };
     let mut saved = Value::Null;
     let mut save_error = None;
     if body.save {
@@ -665,16 +681,20 @@ fn dot_matrix_response(request: &Request, root: &Path) -> Response {
             )
         });
         match crate::dot_matrix::safe_output_base(root, &raw) {
-            Ok(base) => match crate::dot_matrix::write_artifacts(&matrix, size, &base, origin) {
-                Ok(paths) => {
-                    saved = json!({
-                        "schematic": relative_to(root, &paths.schematic),
-                        "spec": relative_to(root, &paths.spec),
-                        "litematic": relative_to(root, &paths.litematic),
-                    });
+            Ok(base) => {
+                match crate::dot_matrix::write_artifacts_with_text(
+                    &matrix, size, &base, origin, text,
+                ) {
+                    Ok(paths) => {
+                        saved = json!({
+                            "schematic": relative_to(root, &paths.schematic),
+                            "spec": relative_to(root, &paths.spec),
+                            "litematic": relative_to(root, &paths.litematic),
+                        });
+                    }
+                    Err(error) => save_error = Some(error),
                 }
-                Err(error) => save_error = Some(error),
-            },
+            }
             Err(error) => save_error = Some(error),
         }
     }
@@ -684,6 +704,7 @@ fn dot_matrix_response(request: &Request, root: &Path) -> Response {
             "ok": true,
             "dotMatrix": info,
             "ports": ports,
+            "font": font,
             "layers": layers,
             "saved": saved,
             "saveError": save_error,
@@ -1550,6 +1571,19 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("x,y,z"));
+        // 4×4 屏在构建前就拒绝字库文本，不触发布线。
+        let bad_text = body_json(&route(
+            &post("/api/dot_matrix", r#"{"size":4,"text":"RF"}"#),
+            &root,
+        ));
+        assert_eq!(bad_text["ok"], false);
+        assert!(bad_text["error"].as_str().unwrap().contains("字库"));
+        let bad_char = body_json(&route(
+            &post("/api/dot_matrix", r#"{"size":8,"text":"R中"}"#),
+            &root,
+        ));
+        assert_eq!(bad_char["ok"], false);
+        assert!(bad_char["error"].as_str().unwrap().contains("字库"));
         let _ = fs::remove_dir_all(&root);
     }
 

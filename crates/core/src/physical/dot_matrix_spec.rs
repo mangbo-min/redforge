@@ -15,10 +15,15 @@ use std::path::Path;
 use serde_json::{json, Map, Value};
 
 use super::dot_matrix::DotMatrix;
+use super::dot_matrix_font::{self, FONT_NAME, GLYPH_COLS, GLYPH_COUNT, GLYPH_ROWS, INDEX_BITS};
 
 /// 默认粘贴原点（未设置 `RF_SPEC_ORIGIN` 且未显式传入时）。
 /// Default paste origin when neither an explicit value nor `RF_SPEC_ORIGIN` is set.
 pub const DEFAULT_SPEC_ORIGIN: [i64; 3] = [1612, 80, 2500];
+
+/// 单次字库文本 spec 的字符数上限，避免一页页写入把 spec 和验收时间撑得过大。
+/// Maximum characters in one font text spec so page-by-page writes stay bounded.
+pub const MAX_TEXT_CHARS: usize = 32;
 
 fn bit_key(name: &str, bit: usize) -> String {
     if name.contains('[') {
@@ -488,4 +493,178 @@ pub fn build_spec_with_origin(matrix: &DotMatrix, schem_path: &Path, origin: [i6
         "outputs": outputs,
         "cases": cases,
     })
+}
+
+/// 校验并把字库文本编码成 6 位索引；`4×4`、空文本、超长和不支持的字符都返回
+/// 可读错误。CLI、MCP、Studio 在构建板子之前调用，避免无效文本浪费一次协商布线。
+///
+/// Validate and encode font text into 6-bit indices. Rejects 4×4 panels, empty
+/// or overlong text, and unsupported characters. CLI/MCP/Studio call this
+/// before building a board so invalid text fails fast without routing.
+pub fn encode_text_for_panel(rows: usize, cols: usize, text: &str) -> Result<Vec<u8>, String> {
+    if dot_matrix_font::glyphs_per_page(rows, cols).is_none() {
+        return Err(format!(
+            "{rows}×{cols} 点阵屏无法使用 8×8 字库：需要 8×8 或 16×16（4×4 屏不支持）"
+        ));
+    }
+    let len = text.chars().count();
+    if len == 0 {
+        return Err("字库文本不能为空".to_string());
+    }
+    if len > MAX_TEXT_CHARS {
+        return Err(format!(
+            "字库文本最多 {MAX_TEXT_CHARS} 个字符，收到 {len} 个"
+        ));
+    }
+    dot_matrix_font::encode_text(text).map_err(|e| e.to_string())
+}
+
+/// 为字库文本生成逐页的 harness 用例：每页先清零显存/显示锁存（8×8 与 16×16
+/// 的 `clear_frame` 流程），复位扫描计数器，按写总线时序写满一帧字位图，再扫描
+/// 一整圈让所有显示锁存刷新；每一步的期望输出由同构软件模型生成。
+///
+/// Build one harness case per text page: clear memory/display latches through
+/// the write bus (the 8×8 and 16×16 `clear_frame` flow), reset the scan counter,
+/// write the full glyph frame with bus-compliant timing, then scan a full ring
+/// and check every lamp against the bit-accurate model.
+pub(crate) fn text_cases(
+    rows: usize,
+    cols: usize,
+    indices: &[u8],
+    text: &str,
+    ticks: u32,
+) -> Result<Vec<Value>, String> {
+    let cells = dot_matrix_font::glyphs_per_page(rows, cols)
+        .ok_or_else(|| format!("{rows}×{cols} 点阵屏无法使用 8×8 字库：需要 8×8 或 16×16"))?;
+    let pages = dot_matrix_font::page_count(rows, cols, indices.len())
+        .ok_or_else(|| format!("{rows}×{cols} 点阵屏无法使用 8×8 字库"))?;
+    let canonical: Vec<char> = text.chars().map(|ch| ch.to_ascii_uppercase()).collect();
+    let mut out = Vec::with_capacity(pages);
+    for page in 0..pages {
+        let start = page * cells;
+        let end = (start + cells).min(indices.len());
+        let page_text: String = canonical[start..end].iter().collect();
+        let name = format!("font page {}/{} \"{}\"", page + 1, pages, page_text);
+        let mut case = Case::new(&name, rows, cols);
+        case.clear_frame(ticks);
+        case.reset(ticks);
+        let pixels =
+            dot_matrix_font::render_page(rows, cols, indices, page).map_err(|e| e.to_string())?;
+        for (row, pattern) in pixels.iter().enumerate() {
+            case.write_row(row, pattern, ticks);
+        }
+        // 扫描一整圈：上升沿依次选中 row1..row_{rows-1} 再回到 row0，刷新全部显示锁存。
+        // Scan a full ring so every display latch refreshes before the final state.
+        for _ in 0..rows {
+            case.step(&[("clk[0]", true)], ticks);
+            case.step(&[("clk[0]", false)], ticks);
+        }
+        out.push(json!({ "name": case.name, "steps": case.steps }));
+    }
+    Ok(out)
+}
+
+/// 在标准时序 spec 基础上追加以内置 64 字符 8×8 字库渲染的文本页用例。
+///
+/// 未传文本时继续使用 [`build_spec_with_origin`]，保证已验收 spec 逐字节不变；
+/// 文本页只写显存/读状态，不改变板卡几何。`4×4` 或非法字符返回错误。
+///
+/// Append text-page cases rendered with the built-in 64-character 8×8 font to
+/// the standard timing spec. Without text callers keep using
+/// [`build_spec_with_origin`] so accepted specs stay byte-identical; text cases
+/// only exercise the write bus and never change board geometry. Returns an
+/// error for 4×4 panels or unsupported characters.
+pub fn build_text_spec_with_origin(
+    matrix: &DotMatrix,
+    schem_path: &Path,
+    origin: [i64; 3],
+    text: &str,
+) -> Result<Value, String> {
+    let rows = matrix.rows;
+    let cols = matrix.cols;
+    let indices = encode_text_for_panel(rows, cols, text)?;
+    let ticks = ticks_for(rows);
+    let mut spec = build_spec_with_origin(matrix, schem_path, origin);
+    let extra = text_cases(rows, cols, &indices, text, ticks)?;
+    if let Some(cases) = spec.get_mut("cases").and_then(Value::as_array_mut) {
+        cases.extend(extra);
+    }
+    let cells = dot_matrix_font::glyphs_per_page(rows, cols).unwrap_or(0);
+    let pages = dot_matrix_font::page_count(rows, cols, indices.len()).unwrap_or(0);
+    let canonical: String = text.chars().map(|ch| ch.to_ascii_uppercase()).collect();
+    if let Some(object) = spec.as_object_mut() {
+        object.insert(
+            "font".to_string(),
+            json!({
+                "name": FONT_NAME,
+                "chars": GLYPH_COUNT,
+                "glyph": [GLYPH_ROWS, GLYPH_COLS],
+                "indexBits": INDEX_BITS,
+                "text": canonical,
+                "encoded": indices,
+                "cellsPerPage": cells,
+                "pageCount": pages,
+            }),
+        );
+    }
+    Ok(spec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_text_for_panel_validates_size_text_and_charset() {
+        assert!(encode_text_for_panel(4, 4, "R").is_err());
+        assert!(encode_text_for_panel(8, 8, "").is_err());
+        let too_long = "A".repeat(MAX_TEXT_CHARS + 1);
+        assert!(encode_text_for_panel(8, 8, &too_long).is_err());
+        assert_eq!(encode_text_for_panel(8, 8, "rf").unwrap(), vec![0x32, 0x26]);
+        assert_eq!(encode_text_for_panel(16, 16, "RF-8").unwrap().len(), 4);
+        assert!(encode_text_for_panel(8, 8, "R中").is_err());
+    }
+
+    #[test]
+    fn text_cases_for_8x8_page_through_all_glyphs() {
+        let indices = encode_text_for_panel(8, 8, "HI").unwrap();
+        let cases = text_cases(8, 8, &indices, "HI", 400).unwrap();
+        assert_eq!(cases.len(), 2);
+        assert_eq!(cases[0]["name"], "font page 1/2 \"H\"");
+        assert_eq!(cases[1]["name"], "font page 2/2 \"I\"");
+        // 清屏 4 + 8*3 + 8*2 = 44，复位 4，写 8 行 24，扫描 8 个周期 16，共 88 步。
+        assert_eq!(cases[0]["steps"].as_array().unwrap().len(), 88);
+        assert_eq!(cases[1]["steps"].as_array().unwrap().len(), 88);
+        let steps = cases[0]["steps"].as_array().unwrap();
+        let last = steps.last().unwrap();
+        assert_eq!(last["expect"]["pixel_r0_c1"], true);
+        assert_eq!(last["expect"]["pixel_r0_c5"], true);
+        assert_eq!(last["expect"]["pixel_r0_c0"], false);
+        assert_eq!(last["expect"]["pixel_r0_c2"], false);
+        assert_eq!(last["expect"]["pixel_r7_c1"], false);
+        // 第 2 页是 'I'：第 0 行中间 3 列亮。
+        let last_i = cases[1]["steps"].as_array().unwrap().last().unwrap();
+        assert_eq!(last_i["expect"]["pixel_r0_c2"], true);
+        assert_eq!(last_i["expect"]["pixel_r0_c3"], true);
+        assert_eq!(last_i["expect"]["pixel_r0_c4"], true);
+        assert_eq!(last_i["expect"]["pixel_r0_c1"], false);
+    }
+
+    #[test]
+    fn text_cases_for_16x16_use_a_2x2_glyph_grid() {
+        let indices = encode_text_for_panel(16, 16, "RF").unwrap();
+        let cases = text_cases(16, 16, &indices, "RF", 400).unwrap();
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0]["name"], "font page 1/1 \"RF\"");
+        // 清屏 4 + 16*3 + 16*2 = 84，复位 4，写 16 行 48，扫描 16 个周期 32，共 168 步。
+        assert_eq!(cases[0]["steps"].as_array().unwrap().len(), 168);
+        let last = cases[0]["steps"].as_array().unwrap().last().unwrap();
+        // 左上是 'R'，右上是 'F'，下半页留空。
+        assert_eq!(last["expect"]["pixel_r0_c1"], true);
+        assert_eq!(last["expect"]["pixel_r0_c5"], false);
+        assert_eq!(last["expect"]["pixel_r0_c9"], true);
+        assert_eq!(last["expect"]["pixel_r0_c13"], true);
+        assert_eq!(last["expect"]["pixel_r8_c1"], false);
+        assert_eq!(last["expect"]["pixel_r15_c13"], false);
+    }
 }

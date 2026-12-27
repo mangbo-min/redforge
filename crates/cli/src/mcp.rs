@@ -246,7 +246,8 @@ fn tool_defs() -> Value {
                     "size": { "type": "integer", "enum": [4, 8, 16], "description": "点阵屏边长：4、8 或 16，默认 4" },
                     "save": { "type": "boolean", "description": "是否写出 .schem / .litematic / .json，默认 false" },
                     "out": { "type": "string", "description": "相对工程根目录的输出基名（可省略扩展名），默认 redforge-out/dot_matrix_<dim>" },
-                    "origin": { "type": "string", "description": "时序 spec 的粘贴原点 x,y,z；默认取 RF_SPEC_ORIGIN 或 1612,80,2500" }
+                    "origin": { "type": "string", "description": "时序 spec 的粘贴原点 x,y,z；默认取 RF_SPEC_ORIGIN 或 1612,80,2500" },
+                    "text": { "type": "string", "description": "可选：用内置 64 字符 8×8 字库（ASCII 0x20–0x5F，6 位索引）把文本渲染用例追加到时序 spec；8×8 每页 1 字、16×16 每页 2×2 共 4 字，4×4 不支持，最多 32 字符" }
                 }
             }
         },
@@ -491,10 +492,22 @@ fn tool_physical(root: &Path, args: &Value) -> Result<Value, String> {
 fn tool_dot_matrix(root: &Path, args: &Value) -> Result<Value, String> {
     let size = crate::dot_matrix::size_from_value(args.get("size"))?;
     let origin = crate::dot_matrix::resolve_origin(args.get("origin").and_then(Value::as_str))?;
+    let text = match args.get("text") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.as_str()),
+        Some(_) => return Err("text 必须是字符串".to_string()),
+    };
+    if let Some(text) = text {
+        crate::dot_matrix::validate_text(size, text)?;
+    }
     let started = Instant::now();
     let matrix = crate::dot_matrix::build(size)?;
     let info = crate::dot_matrix::info_json(&matrix, size, started.elapsed().as_millis());
     let ports = crate::dot_matrix::ports_json(&matrix);
+    let font = match text {
+        Some(text) => crate::dot_matrix::font_json(matrix.rows, matrix.cols, text)?,
+        None => Value::Null,
+    };
     let save = args.get("save").and_then(Value::as_bool).unwrap_or(false);
     let mut saved = Value::Null;
     if save {
@@ -509,7 +522,8 @@ fn tool_dot_matrix(root: &Path, args: &Value) -> Result<Value, String> {
                 )
             });
         let base = crate::dot_matrix::safe_output_base(root, &raw)?;
-        let paths = crate::dot_matrix::write_artifacts(&matrix, size, &base, origin)?;
+        let paths =
+            crate::dot_matrix::write_artifacts_with_text(&matrix, size, &base, origin, text)?;
         saved = json!({
             "schematic": relative(root, &paths.schematic),
             "spec": relative(root, &paths.spec),
@@ -520,6 +534,7 @@ fn tool_dot_matrix(root: &Path, args: &Value) -> Result<Value, String> {
         "ok": true,
         "dotMatrix": info,
         "ports": ports,
+        "font": font,
         "saved": saved,
     }))
 }
@@ -1048,6 +1063,16 @@ mod tests {
             &json!({ "size": 4, "save": true, "out": "../escape" })
         )
         .is_err());
+        // 4×4 不支持 8×8 字库，且在校验阶段就应失败（不必等板子构建）。
+        let err = tool_dot_matrix(&root, &json!({ "size": 4, "text": "RF" }))
+            .expect_err("4x4 font text must be rejected");
+        assert!(err.contains("字库"), "unexpected error: {err}");
+        assert!(tool_dot_matrix(&root, &json!({ "size": 4, "text": 7 })).is_err());
+        // 8×8 的文本校验同样先于构建：非 ASCII 字符和空文本直接报错。
+        let err = tool_dot_matrix(&root, &json!({ "size": 8, "text": "R中" }))
+            .expect_err("unsupported font character must be rejected");
+        assert!(err.contains("字库"), "unexpected error: {err}");
+        assert!(tool_dot_matrix(&root, &json!({ "size": 8, "text": "" })).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 

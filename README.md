@@ -272,11 +272,13 @@ cargo run -p redforge-cli -- gui
 - **积木编辑器**：点「积木」打开画布，添加输入/输出/AND/OR/XOR/NOT，拖拽移动、
   点端口连线，一键生成 `examples/blocks_top.rf`；积木布局存在浏览器本地。
 - **物理端口**：物理构建后列出每个输入拉杆 / 输出红石灯的坐标，方便在游戏里接线。
-- **点阵屏面板**：顶部「点阵屏」按钮配合尺寸下拉（4×4 / 8×8 / 16×16）独立生成 P3
-  帧缓冲扫描屏，不依赖当前 DSL；构建后预览按 Y 层查看结构、端口面板列出拉杆与红石灯
-  坐标，并把 `.schem` / `.litematic` / 时序 spec 写到 `redforge-out/dot_matrix_<dim>.*`。
-  Studio 通过 `POST /api/dot_matrix`（`{size, save, out?, origin?}`）调用与 CLI/MCP
-  相同的构建与 spec 生成代码。
+- **点阵屏面板**：顶部「点阵屏」按钮配合尺寸下拉（4×4 / 8×8 / 16×16）与可选文本输入框
+  独立生成 P3 帧缓冲扫描屏，不依赖当前 DSL；构建后预览按 Y 层查看结构、端口面板列出
+  拉杆与红石灯坐标，并把 `.schem` / `.litematic` / 时序 spec 写到
+  `redforge-out/dot_matrix_<dim>.*`。8×8 / 16×16 填文本时调用内置 64 字符 8×8 字库
+  （`RF8x8-64`）把逐页字形用例追加到 spec，统计面板同时显示 6 位索引与 `#`/`.` 点阵
+  预览。Studio 通过 `POST /api/dot_matrix`（`{size, save, out?, origin?, text?}`）调用与
+  CLI/MCP 相同的构建与 spec 生成代码。
 - **实体七段套件**：`seg[6:0]` 的小设计（包括 `seven_seg_kit.rf`）会自动把 7 盏灯
   排成 a–g 数码管，并给每段留出独立的直通馈线；大译码器仍使用原来的灯列，
   避免把板子拉得过宽。
@@ -415,6 +417,18 @@ P3 是独立显示子系统，主电路只通过写总线改显存，扫描刷�
 `271 × 4 × 341`、34 617 方块、104 条网络，release 构建约 7 秒，在 400 tick/步下
 MCHPRS 与官方 1.20.4 均 PASS 2/2（165 步：95 + 70）。
 
+显示字符时，8×8 / 16×16 点阵屏配套内置 **64 字符 8×8 软件字库 `RF8x8-64`**：
+字符集固定为 ASCII `0x20..=0x5F`（空格、标点、数字 `0-9`、大写字母 `A-Z` 与
+`[\]^_`），正好用 6 位索引寻址；输入中的 ASCII 小写字母自动折叠为大写。每个字形是
+8 行 × 8 列位图，`bit 7` 为最左列，与 `data[col]` 列序一致；5×7 字模放在列 1–5、
+底部第 7 行留空。8×8 屏每页 1 字，16×16 屏按 2×2 宫格每页 4 字（左上、右上、左下、
+右下），超出文本的格子留空；4×4 屏分辨率不足，明确不支持字库。字库是软件帧生成与
+验收 spec 辅助（`physical::dot_matrix_font`），不改变任何板卡几何或基线产物。CLI /
+MCP / Studio 传入可选 `text` 时，除原有 2 个默认用例外，向 spec 追加每页一条
+“清屏 → 复位扫描 → 写满一帧 → 扫描整圈逐灯断言”的时序用例，并写入 `font` 元数据
+（名称、字符集、规范化文本、6 位索引、每页字数、页数）；文本上限 32 字符，空文本、
+不支持的字符和 4×4 屏都返回清晰错误。
+
 官方 1.20.4 可用可选环境变量 `RF_TICK_RATE` 临时加速 `/tick rate` 并精确等待
 相同的游戏 tick 数（不设置时保持 20 TPS 原行为）。最终验收：4×4、8×8 与 16×16
 在 MCHPRS 和官方 1.20.4 均 PASS 2/2（8×8 为 165 步、16×16 为 301 步，每步
@@ -431,11 +445,14 @@ OUT.litematic` 复用同一套 NBT 导出代码。正式入口：
 redforge dot_matrix --size 4  -o .\redforge-out\dot_matrix_4x4
 redforge dot_matrix --size 8  -o .\redforge-out\dot_matrix_8x8
 redforge dot_matrix --size 16 -o .\redforge-out\dot_matrix_16x16 --origin 1612,80,2500
+# 可选 --text：用 RF8x8-64 字库写文本页时序用例（8×8 每页 1 字、16×16 每页 4 字）
+redforge dot_matrix --size 8  -o .\redforge-out\dot_matrix_8x8_text --text "HI"
+redforge dot_matrix --size 16 -o .\redforge-out\dot_matrix_16x16_text --text "RF-8"
 
-# MCP：size=4|8|16，save=true 时在工程目录内写出三个产物；返回统计与端口坐标
-# {"name":"redforge_dot_matrix","arguments":{"size":8,"save":true,"out":"redforge-out/dot_matrix_8x8"}}
+# MCP：size=4|8|16，save=true 时在工程目录内写出三个产物；返回统计、端口坐标与可选 font
+# {"name":"redforge_dot_matrix","arguments":{"size":8,"save":true,"out":"redforge-out/dot_matrix_8x8","text":"HI"}}
 
-# Studio：顶部「点阵屏」+ 尺寸下拉，等价于 POST /api/dot_matrix {"size":8,"save":true}
+# Studio：顶部「点阵屏」+ 尺寸下拉 + 可选文本，等价于 POST /api/dot_matrix {"size":8,"save":true,"text":"HI"}
 ```
 
 > `-o` 是输出基名：`.schem` / `.json` / `.litematic` 会并排写到同一目录。名字只由
@@ -619,8 +636,9 @@ redforge lsp --dir C:\path\to\project
 | `cell` 模块实例化（多文件层次） | ✅（M5-b，递归展开） |
 | 多文件工程与文件级诊断 | ✅（M5-b） |
 | Studio 工程树 / 积木编辑器 / 波形 / 构建失败定位 | ✅（M5-b） |
-| Studio 点阵屏面板（P3 4×4 / 8×8 / 16×16） | ✅（生成、导出与按层预览） |
+| Studio 点阵屏面板（P3 4×4 / 8×8 / 16×16） | ✅（生成、导出、按层预览与字库点阵预览） |
 | P3 点阵屏 CLI / MCP 入口（`redforge dot_matrix` / `redforge_dot_matrix`） | ✅ |
+| P3 点阵屏 64 字符 8×8 字库（`RF8x8-64`，6 位索引，8×8 / 16×16） | ✅（可选 `--text` / `text` 文本时序用例） |
 | MCP Server（stdio）与 AI 工具集 | ✅（M6） |
 | LSP 实时诊断 + 补全 + 跳转/引用/重命名/格式化 | ✅（M1-d，基于已打开文件的词法索引） |
 | `cell` 标准单元实例化（`rs_not` … `rs_dff`） | ✅（v1.0，显式单元 ID） |

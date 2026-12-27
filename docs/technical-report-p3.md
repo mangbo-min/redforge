@@ -352,6 +352,13 @@ watchdog（此前一次运行在 case 切换时超时崩溃）。该清理只影
   34 617 方块、268 个刻意锁定坐标，以及全部 64 个灯位坐标和 14 个拉杆坐标。
 - `bridge_demo_exports_litematic` 验证 `PhysicalGrid::to_litematic` 输出 gzip
   NBT 且包含 `Regions` 复合标签。
+- 字库测试（默认运行）：`dot_matrix_font` 覆盖 64 字符全集与索引往返、小写折叠、
+  字形非空且两两不同、位序 `bit7` 在最左列、8×8 / 16×16 页布局与分页、4×4 与非法
+  字符错误；`dot_matrix_spec` 覆盖 `encode_text_for_panel` 校验、8×8 / 16×16 文本
+  用例步数（88 / 168）与逐灯期望；`dot_matrix`（CLI）覆盖 `--text` 解析与 `font_json`
+  预览。8×8 真实构建并写出文本 spec 的 CLI 测试标为 `#[ignore]`，在 release 下用
+  `cargo test --release -p redforge-cli text_spec_appends_font_cases -- --ignored` 运行，
+  验证追加用例、`font` 元数据及 `.schem` / `.litematic` 与无文本路径逐字节相同。
 
 ### 4.2 harness 时序 spec
 
@@ -455,17 +462,38 @@ node vanilla\run_vanilla_spec.js specs\dot_matrix_16x16.json --base 9000,-60,400
   （`build_spec_with_origin`、`ticks_for`、`resolve_origin`）；
 - `crates/cli/src/dot_matrix.rs`：共享的尺寸解析、构建、产物写出、端口坐标与
   路径校验；
-- **CLI**：`redforge dot_matrix [--size 4|8|16] [-o BASE] [--origin x,y,z]`，写出
-  `BASE.schem` / `BASE.json` / `BASE.litematic`，默认基名
+- **CLI**：`redforge dot_matrix [--size 4|8|16] [-o BASE] [--origin x,y,z]
+  [--text TEXT]`，写出 `BASE.schem` / `BASE.json` / `BASE.litematic`，默认基名
   `dot_matrix_<dim>`；`-o` 可用 `.schem` 等已知扩展名或纯基名；
-- **MCP**：`redforge_dot_matrix { size, save, out, origin }`，返回 `dotMatrix`
-  统计、`ports`（`key` + 坐标）与 `saved`；`save=true` 时写到工程根目录下
-  `redforge-out/dot_matrix_<dim>.*`（或 `out` 指定基名），路径校验拒绝绝对路径
-  与 `..`；
-- **Studio**：顶部「点阵屏」按钮 + 尺寸下拉，`POST /api/dot_matrix
-  { size, save, out?, origin? }`，返回 `dotMatrix`、`ports`、按 Y 层的
-  `layers` 与 `saved`，前端复用物理预览/端口面板展示结构并导出到
-  `redforge-out/dot_matrix_<dim>.*`。
+- **MCP**：`redforge_dot_matrix { size, save, out, origin, text? }`，返回 `dotMatrix`
+  统计、`ports`（`key` + 坐标）、`font`（未传文本时为 `null`）与 `saved`；
+  `save=true` 时写到工程根目录下 `redforge-out/dot_matrix_<dim>.*`（或 `out` 指定
+  基名），路径校验拒绝绝对路径与 `..`；
+- **Studio**：顶部「点阵屏」按钮 + 尺寸下拉 + 可选文本输入框，`POST /api/dot_matrix
+  { size, save, out?, origin?, text? }`，返回 `dotMatrix`、`ports`、`font`、按 Y 层的
+  `layers` 与 `saved`，前端复用物理预览/端口面板展示结构，并在统计面板显示 6 位索引
+  与逐页 `#`/`.` 点阵预览，导出到 `redforge-out/dot_matrix_<dim>.*`。
+
+### 4.7 字符库（`RF8x8-64`）与文本时序用例
+
+点阵屏的配套字库位于 `redforge-core::physical::dot_matrix_font`，是纯软件字符生成与
+spec 辅助，不增加硬件、不改变任何板卡几何或 9 份已验收基线：
+
+- **字符集**：ASCII `0x20..=0x5F` 共 64 个字符（空格、标点、数字 `0-9`、大写
+  `A-Z`、`[\]^_`），6 位索引 `0..63`；输入小写字母折叠为大写。
+- **字形**：8×8 位图，`row` 字节 `bit 7` 为最左列（列 0），与 `data[col]` 一致；
+  5×7 字模居中放在列 1–5，第 7 行留空；空格全零。64 个字形互不相同、均非空
+  （空格除外），由单元测试全覆盖。
+- **页布局**：8×8 屏每页 1 字；16×16 屏按 2×2 宫格每页 4 字（左上、右上、左下、
+  右下），末尾不足 4 字的格子留空；4×4 屏明确不支持字库。单次文本最多 32 字符。
+- **文本 spec**：显式传入非空 `text` 时，保留默认 2 个用例，按页追加
+  `font page k/n "<文本>"` 用例：每页复用 `clear_frame` 清显存/显示锁存、`reset`
+  复位扫描，再按写总线时序写满该页帧、扫描一整圈刷新全部显示锁存，每步期望由
+  软件模型生成；8×8 每页 88 步，16×16 每页 168 步（400 tick/步）。spec 顶层额外写
+  `font` 对象（`name` / `chars` / `glyph` / `indexBits` / `text` / `encoded` /
+  `cellsPerPage` / `pageCount`）。不传 `text` 时 spec 生成路径与已验收产物逐字节
+  不变；`.schem` / `.litematic` 不受 `text` 影响。空文本、超长、不支持的字符、
+  4×4 屏都在校验阶段报错且不写文件。
 
 ## 5. 发布边界
 
@@ -479,6 +507,8 @@ node vanilla\run_vanilla_spec.js specs\dot_matrix_16x16.json --base 9000,-60,400
   最坏约 120 tick，验收 spec 每步 200 tick；8×8 / 16×16 经低延迟分半布局后
   最坏路径可在 400 tick 内稳定，验收 spec 每步 400 tick，更快的时钟不在保证
   范围内。
+- 配套字库 `RF8x8-64` 是软件 8×8 字库（64 字符，ASCII 0x20–0x5F），只用于帧生成、
+  预览与可选文本时序用例；4×4 屏不支持，硬件仍只接受原始的 `addr/data/we` 写总线。
 - 点阵屏已通过独立面板/工具接入 CLI / MCP / Studio（§4.6），不占用 DSL 编辑画布；
   DSL 另行支持 unpacked 数组与动态位索引（见 README 的 DSL 支持表）。
 - MCHPRS 仅用于快速回归，官方 1.20.4 验收才是最终判定。

@@ -196,10 +196,28 @@ CLI 的 `redforge physical -o OUT.litematic` 按扩展名选择格式，点阵�
   Studio/示例入口同步支持 `size=8`，harness 新增 `schems/dot_matrix_8x8.*`
   与 `specs/dot_matrix_8x8.json`。
 
+### 10. 配套 64 字符 8×8 字库（`RF8x8-64`）
+
+- 点阵屏有了实体显示器，需要一个随产品配套的字符库，让用户不必自己设计字模或
+  拼接像素。决策：在 `physical::dot_matrix_font` 内置 **64 个字符**的 8×8 软件字库。
+  字符集固定为 ASCII `0x20..=0x5F`（空格、标点、数字 `0-9`、大写 `A-Z` 与
+  `[\]^_`），恰好 64 个，用 6 位索引 `0..63` 寻址；输入小写字母折叠为大写。
+- 字形为 8 行 × 8 列位图，`bit 7` 是最左列（列 0），与屏幕 `data[col]` 列序一致；
+  标准 5×7 字模放在列 1–5（左 1 格、右 2 格留白），行 7 留空，空格为全零字形。
+- 页布局：8×8 屏每页 1 字；16×16 屏按 2×2 宫格每页 4 字，按文本顺序填左上、
+  右上、左下、右下，超出文本的格子留空；4×4 屏分辨率不足，明确不支持 8×8 字形。
+- 字库只做软件帧渲染与验收文本生成，不改变 4×4 / 8×8 / 16×16 任何板卡几何或
+  已验收的 9 份基线产物。CLI `--text`、MCP `text`、Studio 文本输入只在显式传入时
+  追加逐页时序用例（清屏 → 复位扫描 → 写满一帧 → 扫描整圈逐灯断言）并写 `font`
+  元数据；未传文本时 `build_spec_with_origin` 与既有产物逐字节不变。单次文本上限
+  32 字符，避免 spec 与真机验收时间失控；非法文本在校验阶段失败，不触发布线。
+- 文本页用例复用 `clear_frame` 和与硬件同构的 `Model`，8×8 每页 88 步、16×16
+  每页 168 步（400 tick/步），与已验收的默认两用例并存于同一 spec。
+
 ## 后果
 
-- 新增 `crates/core/src/physical/dot_matrix.rs`、示例生成器
-  `crates/core/examples/dot_matrix.rs`、harness 时序 spec；
+- 新增 `crates/core/src/physical/dot_matrix.rs`、`physical/dot_matrix_font.rs`、
+  示例生成器 `crates/core/examples/dot_matrix.rs`、harness 时序 spec；
 - `physical.rs` 与 `build.rs` 只增加白名单校验入口、`to_litematic` 与
   `state_conflicts_with_other` 的 `pub(crate)` 可见性，已有 DSL 构建路径不变；
 - 4×4 是已验收 MVP，8×8 与 16×16 复用同一像素瓦片与布局核心放大；仍不是

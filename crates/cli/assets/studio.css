@@ -645,6 +645,37 @@ button.secondary {
 .stats dd { margin: 0; word-break: break-word; }
 .stats .chips { display: flex; flex-wrap: wrap; gap: 5px; }
 
+.dotmatrix-text { width: 132px; }
+
+.font-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.font-page {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+
+.font-page-title {
+  margin-bottom: 6px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.font-page pre {
+  margin: 0;
+  color: var(--accent-2);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.05;
+  letter-spacing: 0.04em;
+}
+
 .chip {
   padding: 2px 7px;
   border: 1px solid var(--line);

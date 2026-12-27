@@ -9,6 +9,8 @@ const els = {
   physicalLayout: $('physical-layout'),
   dotMatrixBtn: $('btn-dotmatrix'),
   dotMatrixSize: $('dotmatrix-size'),
+  dotMatrixText: $('dotmatrix-text'),
+  dotMatrixFont: $('dotmatrix-font'),
   buildFailure: $('build-failure'),
   failureKind: $('failure-kind'),
   failureMessage: $('failure-message'),
@@ -633,7 +635,24 @@ async function physical() {
   }
 }
 
-function renderDotMatrixStats(info, saved) {
+function renderDotMatrixFont(font) {
+  if (!els.dotMatrixFont) return
+  if (!font) {
+    els.dotMatrixFont.hidden = true
+    els.dotMatrixFont.innerHTML = ''
+    return
+  }
+  const header = `<div class="font-page-title"><strong>${escapeHtml(font.name)}</strong> · ${font.chars} 字符 · 6 位索引 [${(font.encoded || []).join(', ')}] · ${font.pageCount} 页</div>`
+  const pages = (font.pages || []).map((page) => `
+    <div class="font-page">
+      <div class="font-page-title">第 ${page.page}/${page.pageCount} 页 · "${escapeHtml(page.text)}"</div>
+      <pre>${escapeHtml(page.ascii)}</pre>
+    </div>`).join('')
+  els.dotMatrixFont.innerHTML = header + pages
+  els.dotMatrixFont.hidden = false
+}
+
+function renderDotMatrixStats(info, saved, font) {
   if (!info) return
   const rows = [
     ['类型', 'P3 点阵屏（帧缓冲 + 扫描显示控制器）'],
@@ -646,6 +665,11 @@ function renderDotMatrixStats(info, saved) {
     ['每步 tick', String(info.ticksPerStep)],
     ['构建用时', `${info.elapsedMs} ms`],
   ]
+  if (font) {
+    rows.push(['字库', `${escapeHtml(font.name)}（${font.chars} 字符，ASCII 0x20–0x5F）`])
+    rows.push(['文本', `<code>${escapeHtml(font.text)}</code>（6 位索引 [${(font.encoded || []).join(', ')}]）`])
+    rows.push(['文本页', `${font.pageCount} 页 · 每页 ${font.cellsPerPage} 字`])
+  }
   if (saved) {
     rows.push(['导出 .schem', `<code>${escapeHtml(saved.schematic)}</code>`])
     rows.push(['导出 .litematic', `<code>${escapeHtml(saved.litematic)}</code>`])
@@ -654,6 +678,7 @@ function renderDotMatrixStats(info, saved) {
   els.stats.innerHTML = rows
     .map(([key, value]) => `<dt>${key}</dt><dd>${value}</dd>`)
     .join('')
+  renderDotMatrixFont(font)
   els.moduleLabel.textContent = `点阵屏 ${info.dim} · ${info.blocks} 方块`
 }
 
@@ -661,9 +686,12 @@ async function dotMatrix() {
   if (state.busy) return
   clearBuildFailure()
   const size = Number(els.dotMatrixSize ? els.dotMatrixSize.value : 4) || 4
+  const text = (els.dotMatrixText ? els.dotMatrixText.value : '').trim()
   setBusy(true, `点阵屏 ${size}×${size} 构建中…`)
   try {
-    const result = await api('/api/dot_matrix', { size, save: true })
+    const payload = { size, save: true }
+    if (text) payload.text = text
+    const result = await api('/api/dot_matrix', payload)
     if (!result.ok) {
       setStatus('err', '点阵屏构建失败')
       renderDiagnostics([{
@@ -676,7 +704,7 @@ async function dotMatrix() {
       return
     }
     renderDiagnostics([])
-    renderDotMatrixStats(result.dotMatrix, result.saved)
+    renderDotMatrixStats(result.dotMatrix, result.saved, result.font)
     renderPortMap(result.ports)
     switchTab('preview')
     setupPreview(result)
@@ -841,6 +869,10 @@ function renderStats(stats, physicalInfo) {
   els.stats.innerHTML = rows
     .map(([key, value]) => `<dt>${key}</dt><dd>${value}</dd>`)
     .join('')
+  if (els.dotMatrixFont) {
+    els.dotMatrixFont.hidden = true
+    els.dotMatrixFont.innerHTML = ''
+  }
   els.moduleLabel.textContent = stats.module ? `${stats.module} · ${stats.bitGates} 位级门` : ''
 }
 

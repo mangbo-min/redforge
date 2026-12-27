@@ -29,6 +29,7 @@
         <option value="8">8×8 点阵</option>
         <option value="16">16×16 点阵</option>
       </select>
+      <input id="dotmatrix-text" class="layout-select dotmatrix-text" type="text" maxlength="32" placeholder="字库文本（可选）" autocomplete="off" title="可选：用内置 64 字符 8×8 字库生成文本验收用例（8×8 每页 1 字、16×16 每页 4 字，4×4 不支持，最多 32 字符）">
       <button id="btn-dotmatrix" title="生成 P3 点阵屏并导出 .schem / .litematic / spec">点阵屏</button>
       <button id="btn-blocks" title="用积木拼电路并生成代码">积木</button>
     </div>
@@ -130,6 +131,7 @@
         <dl id="stats" class="stats">
           <dt>状态</dt><dd class="muted">还没有编译。</dd>
         </dl>
+        <div id="dotmatrix-font" class="font-preview" hidden></div>
       </div>
 
       <div id="tab-io" class="tab-panel io-panel">
