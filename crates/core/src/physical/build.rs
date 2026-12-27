@@ -1170,6 +1170,7 @@ fn negotiate_routes(
     width: u32,
     depth: u32,
     debug_build: bool,
+    sequential: bool,
 ) -> Option<PhysicalGrid> {
     const MAX_ITERATIONS: usize = 150;
     const INITIAL_PRESENT: u32 = 2;
@@ -1232,7 +1233,19 @@ fn negotiate_routes(
                 owned: &owned,
                 blocked,
                 row_penalty: &penalty,
-                jitter,
+                // 时序网表的反馈/复位轨常出现两条等长路径反复互换的僵局：
+                // 每一轮协商给等长候选一个确定性的轮次扰动，帮助跳出
+                // 2 个冲突格的平台期。组合网表保持原有扰动，避免改变
+                // 已验收大板的布线几何。
+                // Sequential nets can trade equal-length reset/feedback paths
+                // forever; a deterministic per-iteration tie-break breaks
+                // the two-cell plateau. Combinational routing keeps its
+                // original jitter so accepted geometries stay identical.
+                jitter: if sequential {
+                    jitter.wrapping_add(iteration as u32)
+                } else {
+                    jitter
+                },
                 soft: Some(&soft),
             };
             let mut local = base.clone();
@@ -1637,6 +1650,41 @@ fn build_with_config(
         });
     }
 
+    // 常量驱动源：常量 1 用常开拉杆驱动一格专用红石线，常量 0 用一格悬空
+    // 红石线。旧实现把所有常量都接到 `(2, 2)`，那正好是第一个输入拉杆的
+    // 源格，只要常量网络和 Input(0) 同时出现就会在复核中短接。
+    // 只在常量确实需要驱动门输入时才放夹具，避免改变没有常量网络的板子几何。
+    // Constant drivers: true uses an always-on lever feeding a dedicated dust
+    // cell; false uses an unpowered dust cell. Only stamp fixtures when a
+    // constant actually feeds gate inputs, so boards without constants keep
+    // their exact geometry.
+    let mut const_sources: HashMap<Signal, (u32, u32)> = HashMap::new();
+    let const_z = input_bottom.saturating_sub(2).max(1);
+    for (slot, sig) in [Signal::Const(true), Signal::Const(false)]
+        .into_iter()
+        .enumerate()
+    {
+        if !nets.contains_key(&sig) {
+            continue;
+        }
+        let x = 2 + slot as u32 * 3;
+        let source = (x, const_z);
+        grid.set(BlockPos::new(source.0, 1, source.1), dust());
+        if sig == Signal::Const(true) {
+            // 有源拉杆是原版认可的合法常量源；红石块直接贴红石线会被
+            // `PhysicalGrid::verify` 判为 CoupledDust（强充能方块耦合）。
+            // 输入夹具的拉杆正是同样的结构，只是常量源保持常开。
+            grid.set(
+                BlockPos::new(x - 1, 1, const_z),
+                PhysicalBlock::Lever { powered: true },
+            );
+            block_around(&mut blocked, x - 1, const_z, width, depth);
+        }
+        // 常量格本身保留给常量网络，其它网络不能从它四邻接入。
+        blocked.insert(source);
+        const_sources.insert(sig, source);
+    }
+
     // 固定网络顺序：`HashMap` 的迭代顺序随进程随机，会让同一设计每次生成
     // 不同的（虽然都正确的）布线与方块数。按信号排序保证可复现。
     let mut nets: Vec<(Signal, Vec<Sink>)> = nets.into_iter().collect();
@@ -1645,7 +1693,10 @@ fn build_with_config(
     // 每条网络：驱动源 + 全部汇点（汇点各自已占的端口格）。
     let mut routes: Vec<NetRoute> = Vec::with_capacity(nets.len());
     for (sig, sinks) in nets {
-        let source = source_of(&gates, &inputs, sig);
+        let source = match sig {
+            Signal::Const(_) => const_sources[&sig],
+            _ => source_of(&gates, &inputs, sig),
+        };
         let mut own = HashSet::new();
         own.insert(source);
         if let Signal::Gate(gate) = sig {
@@ -1987,18 +2038,30 @@ fn build_with_config(
     }
 
     // 协商式布线迭代很贵：只对板面紧凑的折叠配置启用。分层配置即使估算
-    // 面积不大，实际布线也要遍历 3 层状态空间，单轮就比折叠板慢一个量级；
-    // 折叠线性布局只有 3.5~4 万格，实测 46 轮收敛。正常尝试仍然先跑完，
-    // 不改变已验收板子。
-    if !net.sequential
-        && net.gates.len() > LARGE_COMBINATIONAL_GATES
-        && cfg.linear
-        && estimated_area(net, &cfg) <= NEGOTIATE_MAX_AREA
-    {
+    // 面积不大，实际布线也要遍历 3 层状态空间，单轮就比折叠板慢一个量级。
+    // 正常尝试仍然先跑完，不改变已验收板子。
+    //
+    // v1.0 阶段 2 起，时序网表（异步复位 + 自反馈、2 位计数器）在全部正常
+    // 布局与拆线重布失败后也进入同一兜底：它们的短反馈与复位轨正是独占式
+    // 贪心 A* 最容易布出短接/死锁的形态。
+    let negotiable = if net.sequential {
+        true
+    } else {
+        net.gates.len() > LARGE_COMBINATIONAL_GATES
+    };
+    if negotiable && cfg.linear && estimated_area(net, &cfg) <= NEGOTIATE_MAX_AREA {
         if debug_build {
             eprintln!("  normal attempts exhausted, trying negotiated routing");
         }
-        if let Some(grid) = negotiate_routes(&base, &routes, &blocked, width, depth, debug_build) {
+        if let Some(grid) = negotiate_routes(
+            &base,
+            &routes,
+            &blocked,
+            width,
+            depth,
+            debug_build,
+            net.sequential,
+        ) {
             return Ok(Built {
                 nand_cells: gates.len(),
                 grid,
@@ -2321,7 +2384,7 @@ fn source_of(gates: &[PlacedGate], inputs: &[BuiltInput], sig: Signal) -> (u32, 
     match sig {
         Signal::Input(i) => inputs.get(i).map(|input| input.source).unwrap_or((2, 2)),
         Signal::Gate(g) => gates.get(g).map(PlacedGate::source).unwrap_or((2, 2)),
-        Signal::Const(_) => (2, 2),
+        Signal::Const(_) => unreachable!("constant sources come from dedicated fixtures"),
     }
 }
 
@@ -2463,6 +2526,115 @@ mod tests {
         assert!(net.gates.len() > 9, "reset gating should add gates");
         let built = build_net(&net).expect("build");
         assert_eq!(built.grid.verify(), Vec::new());
+    }
+
+    #[test]
+    fn constant_sources_do_not_share_the_first_input_source() {
+        // 旧实现把所有 `Signal::Const` 的源都放在 `(2, 2)`，和 `Input(0)` 的源格
+        // 重合；只要常量和第一个输入同时驱动门输入，复核必然报短接。这里手动
+        // 构造降级后的 NAND 网表，覆盖常量 1/0 各自拥有独立夹具的回归。
+        // Old builds placed every `Signal::Const` source at `(2, 2)`, the same
+        // cell as `Input(0)`; any board using both shorted during verification.
+        let net = NandNetlist {
+            name: "constant_sources".into(),
+            inputs: vec![InputBit {
+                name: "a".into(),
+                bit: 0,
+            }],
+            outputs: vec![
+                OutputBit {
+                    name: "y_true".into(),
+                    bit: 0,
+                    signal: Signal::Gate(0),
+                },
+                OutputBit {
+                    name: "y_false".into(),
+                    bit: 0,
+                    signal: Signal::Gate(1),
+                },
+            ],
+            gates: vec![
+                NandGate {
+                    a: Signal::Input(0),
+                    b: Signal::Const(true),
+                },
+                NandGate {
+                    a: Signal::Input(0),
+                    b: Signal::Const(false),
+                },
+            ],
+            sequential: false,
+        };
+        let built =
+            build_net_report_with_strategy(&net, OutputStyle::Columns, LayoutStrategy::Linear)
+                .expect("constant-source netlist must build");
+        assert_eq!(built.grid.verify(), Vec::new());
+        assert_eq!(built.inputs.len(), 1);
+        assert_eq!(built.inputs[0].source, (2, 2));
+        // 常量 1 的夹具由常开拉杆驱动，常量 0 是悬空红石线；两者都不在输入源格上。
+        assert_eq!(
+            built.grid.get(BlockPos::new(1, 1, 4)),
+            Some(&PhysicalBlock::Lever { powered: true })
+        );
+        assert!(matches!(
+            built.grid.get(BlockPos::new(2, 1, 4)),
+            Some(PhysicalBlock::Dust { .. })
+        ));
+        assert!(matches!(
+            built.grid.get(BlockPos::new(5, 1, 4)),
+            Some(PhysicalBlock::Dust { .. })
+        ));
+    }
+
+    #[test]
+    #[ignore = "slow in debug builds; run with --release --ignored"]
+    fn async_toggle_with_standard_cells_builds_with_constants() {
+        // 标准单元 `rs_dff` 的复位网络会引入门输入常量（旧实现下与 clk 输入
+        // 短接）。该设计修复前任何布局都失败，修复后正常尝试即可布通。
+        // The `rs_dff` reset network introduces gate-input constants; before the
+        // fixture fix this design failed every layout because it shorted clk.
+        let design = design_of(
+            "module async_toggle_cells (input clk, input rst_n, output q) {
+                wire d;
+                wire rst;
+                wire nq;
+                cell rs_not u_rst(.a(rst_n), .y(rst));
+                cell rs_not u_inv(.a(nq), .y(d));
+                cell rs_dff u_dff(.d(d), .clk(clk), .rst(rst), .q(nq));
+                assign q = nq;
+            }",
+        );
+        let net = lower_to_nand(&design).expect("lower");
+        assert!(
+            net.gates
+                .iter()
+                .any(|g| matches!(g.a, Signal::Const(_)) || matches!(g.b, Signal::Const(_))),
+            "the reset network should exercise constant gate inputs"
+        );
+        let built = build(&design).expect("build async toggle");
+        assert_eq!(built.grid.verify(), Vec::new());
+        assert_eq!(built.inputs.len(), 2);
+        assert_eq!(built.outputs.len(), 1);
+    }
+
+    #[test]
+    #[ignore = "slow negotiated sequential fallback; run with --release --ignored"]
+    fn async_counter_two_bits_converges_through_negotiated_fallback() {
+        // 2 位异步复位计数器在正常独占布局/拆线重布全部失败后，应由协商式布线
+        // 兜底收敛并通过结构复核。
+        // The 2-bit async-reset counter fails normal exclusive routing and must
+        // converge through the negotiated fallback when built.
+        let src = include_str!("../../../../examples/counter2_async.rf");
+        let design = design_of(src);
+        let net = lower_to_nand(&design).expect("lower");
+        assert!(net.sequential, "counter2_async must be sequential");
+        let built =
+            build_net_report_with_strategy(&net, OutputStyle::Columns, LayoutStrategy::Auto)
+                .expect("negotiated fallback should route counter2_async");
+        assert_eq!(built.grid.verify(), Vec::new());
+        assert_eq!(built.inputs.len(), 2);
+        assert_eq!(built.outputs.len(), 2);
+        assert!(built.nand_cells > 28, "two DFFs plus incrementer");
     }
 
     #[test]

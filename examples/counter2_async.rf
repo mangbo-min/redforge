@@ -1,0 +1,19 @@
+// 示例：2 位异步复位二进制计数器（复位轨 + 自反馈的布线边界回归）
+// rst_n 低有效：rst_n=0 时异步清零；rst_n=1 时每个 clk 上升沿加 1
+// （00 → 01 → 10 → 11 → 00）。
+// Example: 2-bit asynchronous-reset binary counter used as the routing
+// boundary regression for reset rails plus self-feedback. rst_n is active low.
+module counter2_async (
+  input        clk,
+  input        rst_n,
+  output [1:0] q
+) {
+  reg [1:0] r;
+
+  always @(posedge clk or negedge rst_n) {
+    if (!rst_n) r <= 2'b00;
+    else r <= r + 2'b01;
+  }
+
+  assign q = r;
+}

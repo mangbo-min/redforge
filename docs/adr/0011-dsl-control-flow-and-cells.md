@@ -120,6 +120,7 @@
   新警告：`W3010`（非法属性值）、`W3011`（未知属性键）；
 - 既有示例（含 counter1、reset_rails、full_adder 等）在本阶段不改变物理产物；
   点阵屏九份基线由脚本冻结；
-- 阶段 2 将用 `examples/reset_rails.rf` 与 `examples/counter2.rf` 复现布线边界，
-  改进 A* 与协商兜底；阶段 3 改造 harness 全量回归，阶段 4 更新 LSP/Studio/
-  MCP/文档，阶段 5 发布 v1.0.0。
+- 阶段 2 复用 `examples/reset_rails.rf` 与 `examples/counter2.rf` 复现布线边界，
+  修复常量源并为时序网表启用协商兜底，结论见
+  [ADR-0012](0012-routing-boundary-fixes.md)；阶段 3 改造 harness 全量回归，
+  阶段 4 更新 LSP/Studio/MCP/文档，阶段 5 发布 v1.0.0。
