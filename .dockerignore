@@ -1,0 +1,11 @@
+.git
+.github
+target
+out
+redforge-out
+*.pdb
+*.rs.bk
+*.schem
+*.litematic
+deploy/Caddyfile.generated
+deploy/backups

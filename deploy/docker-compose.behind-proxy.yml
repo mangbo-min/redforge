@@ -1,0 +1,31 @@
+name: redforge-pilot-behind-proxy
+
+# Integration with an existing Nginx/Caddy on the same Linux host:
+#   docker compose -f docker-compose.behind-proxy.yml up -d --build
+#
+# Host networking makes Studio listen on the host's 127.0.0.1:7878 only.
+# The existing reverse proxy owns 80/443, TLS, and Basic Auth, and proxies
+# to http://127.0.0.1:7878. Do not use this file on Docker Desktop for
+# Windows/macOS (host networking there does not publish to the host loopback).
+#
+# See nginx-redforge.conf.example and Caddyfile.behind-proxy.example.
+
+services:
+  redforge:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: redforge-pilot:local
+    restart: unless-stopped
+    init: true
+    command: ["gui", "--no-open", "--port", "7878", "--dir", "/srv/redforge"]
+    network_mode: host
+    volumes:
+      - redforge_workspace:/srv/redforge
+    mem_limit: 2g
+    cpus: 2.0
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  redforge_workspace:

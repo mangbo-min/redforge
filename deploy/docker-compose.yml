@@ -1,0 +1,46 @@
+name: redforge-pilot
+
+# Standalone pilot: Caddy terminates HTTPS and enforces Basic Auth, then
+# proxies to Studio on the shared loopback interface. Only 80/443 are
+# published; Studio's 7878 port never leaves the container network namespace.
+#
+# Prepare with: sudo ./setup.sh --domain redforge.example.com
+# See README.md in this directory.
+
+services:
+  redforge:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: redforge-pilot:local
+    restart: unless-stopped
+    init: true
+    command: ["gui", "--no-open", "--port", "7878", "--dir", "/srv/redforge"]
+    volumes:
+      - redforge_workspace:/srv/redforge
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    mem_limit: 2g
+    cpus: 2.0
+    security_opt:
+      - no-new-privileges:true
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    network_mode: "service:redforge"
+    depends_on:
+      - redforge
+    volumes:
+      - ./Caddyfile.generated:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  redforge_workspace:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,28 @@
+# Example snippet for an existing Caddy on the same host (Caddy owns 80/443
+# and TLS). Start Studio first with:
+#   cd deploy
+#   docker compose -f docker-compose.behind-proxy.yml up -d --build
+#
+# Generate the bcrypt hash:
+#   docker run --rm caddy:2-alpine caddy hash-password --plaintext 'your-password'
+# Then add this block to the existing Caddyfile and reload Caddy.
+#
+# If the existing Caddy runs in a Docker bridge network instead of host
+# networking, 127.0.0.1:7878 is the Caddy container's own loopback, not the
+# host's: either run Caddy with host networking, or point upstream at the
+# host address reachable from that container.
+
+redforge.example.com {
+	basic_auth {
+		pilot $2a$14$REPLACE_WITH_BCRYPT_HASH
+	}
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:7878
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+}

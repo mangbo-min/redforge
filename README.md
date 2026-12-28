@@ -94,6 +94,7 @@ redforge/
 │   ├── announcement-v0.2.0-m5a.md M5-a 发布说明
 │   ├── announcement-v0.2.0-m6.md  M6 发布说明
 │   └── announcement-v1.0.0.md     v1.0.0 发布说明
+├── deploy/             网站试点部署包（Docker Compose + Caddy / 已有反代接入）
 └── .github/workflows/  CI：fmt → clippy → test
 ```
 
@@ -296,6 +297,11 @@ cargo run -p redforge-cli -- gui
 
 细节见 [M5-a 技术报告](docs/technical-report-m5a.md) 与
 [ADR-0007](docs/adr/0007-local-web-studio.md)。
+
+需要把 Studio 放到域名网站上做小范围试点时，`redforge gui` 只监听 `127.0.0.1`
+的特性正好配合反向代理使用；仓库提供现成的 Docker Compose + Caddy（自动 HTTPS、
+Basic Auth、健康检查）或接入已有 Nginx/Caddy 的部署包，见
+[deploy/README.md](deploy/README.md)。
 
 ### 实体七段套件（M5-b）
 

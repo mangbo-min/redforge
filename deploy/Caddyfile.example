@@ -1,0 +1,25 @@
+# Example Caddyfile for standalone deployment.
+# In practice deploy/setup.sh writes Caddyfile.generated automatically.
+#
+# Generate a bcrypt hash yourself with:
+#   docker run --rm caddy:2-alpine caddy hash-password --plaintext 'your-password'
+# then replace the placeholder below (keep the leading `$` characters intact).
+
+{
+	email you@example.com
+}
+
+redforge.example.com {
+	basic_auth {
+		pilot $2a$14$REPLACE_WITH_BCRYPT_HASH
+	}
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:7878
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+}

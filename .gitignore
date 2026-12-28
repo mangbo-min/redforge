@@ -5,3 +5,5 @@
 /out/
 *.litematic
 *.schem
+/deploy/Caddyfile.generated
+/deploy/backups/
