@@ -7,8 +7,8 @@
 服务只通过 **stdio** 通信，不监听网络端口；日志写 stderr，stdout 只写 JSON-RPC 消息。
 `shutdown` 请求回复后进程退出。
 
-当前版本：`v0.2.0-m6`。发布说明见
-[v0.2.0-m6](announcement-v0.2.0-m6.md)。
+当前版本：`v1.0.0`。发布说明见
+[v1.0.0](announcement-v1.0.0.md)。
 
 ## 启动
 

@@ -131,8 +131,10 @@
   的 63/64 中途读数）；`paste()` 的 `settleTicks` 与顺序 spec 的 `steps`
   都能在服务器确认后正确读到输出（`counter1` 2/2）。
 - 4 个越界板卡的官方 1.20.4 既有验收结论保持有效：`auto_add3` 64/64、
-  `auto_add4` 256/256、`auto_deco45` 16/16、`auto_seven_seg` 16/16（阶段 5
-  最终发布验收会以全新 `--base` 复验）。
+  `auto_add4` 256/256、`auto_deco45` 16/16、`auto_seven_seg` 16/16；阶段 5
+  发布前已以全新 `--base` 逐块复验通过（`auto_add3` 64/64、`auto_deco45`
+  16/16、`auto_seven_seg` 16/16、`auto_add4` 256/256，`RF_TICK_RATE=500`，
+  见 [v1.0.0 发布说明](../announcement-v1.0.0.md)）。
 
 ## 后果
 

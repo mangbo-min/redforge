@@ -5,9 +5,11 @@
 
 红石专用 DSL 的一站式开发工具。目标是把逻辑代码直接编译为可在 Minecraft 中使用的红石电路结构。
 
-> 当前状态：**M1–M6 已完成（v0.2.0-m6）**。在 M5 工作台、多文件工程、
-> 可视化积木与逐拍波形的基础上，`redforge mcp` 把编译、求值、波形、物理构建、
-> 文件读写和 harness 暴露为 MCP 工具，AI 客户端可以直接写 DSL、读诊断、验证并导出。
+> 当前状态：**v1.0.0 已发布**（M1–M6、P3 点阵屏与 v1.0 阶段 0–5 全部完成）。
+> 在 M5 工作台、多文件工程、可视化积木、逐拍波形与 M6 MCP Server 的基础上，
+> v1.0 补齐了编译期 `for`、组合函数、`cell rs_*` 标准单元、`@redstone` 模块属性、
+> 64 字符 `RF8x8-64` 字库、常量源夹具与时序网表协商式布线兜底，并同步 LSP/Studio/
+> MCP/文档与 harness 全量回归。发布说明见 [v1.0.0](docs/announcement-v1.0.0.md)。
 >
 > 真实红石验收仍以官方 1.20.4 为准：`register1`（异步复位寄存器）**3/3**、
 > `counter1`（同步复位翻转计数器）**2/2**、`dff_simple`（无复位 DFF）**2/2**；
@@ -90,7 +92,8 @@ redforge/
 │   ├── technical-report-m6.md     M6 MCP Server 技术报告
 │   ├── mcp.md                     MCP 使用指南
 │   ├── announcement-v0.2.0-m5a.md M5-a 发布说明
-│   └── announcement-v0.2.0-m6.md  M6 发布说明
+│   ├── announcement-v0.2.0-m6.md  M6 发布说明
+│   └── announcement-v1.0.0.md     v1.0.0 发布说明
 └── .github/workflows/  CI：fmt → clippy → test
 ```
 
@@ -740,7 +743,11 @@ node vanilla\features.js
       （[ADR-0013](docs/adr/0013-harness-full-regression.md)）
 - [x] v1.0 阶段 4：LSP/Studio 同步 v1.0 语法（`function`/`integer`/`genvar`/标准单元/
       `@redstone` 补全与索引），MCP/入门指南/文档更新
-- [ ] v1.0 阶段 5：发布 `v1.0.0` 与官方 1.20.4 最终验收
+- [x] v1.0 阶段 5：发布 `v1.0.0` 与官方 1.20.4 最终验收——4 个 MCHPRS 越界板卡
+      以全新 `--base` 复验通过（`auto_add3` 64/64、`auto_deco45` 16/16、
+      `auto_seven_seg` 16/16、`auto_add4` 256/256），`auto_add8` 64/64、
+      点阵屏 4×4/8×8/16×16 均 2/2、`register1` 3/3、`counter1` 2/2、
+      `dff_simple` 2/2、原版特性 16/16（[发布说明](docs/announcement-v1.0.0.md)）
 
 ## 设计文档
 
@@ -755,6 +762,7 @@ node vanilla\features.js
 - [M6 MCP Server 技术报告](docs/technical-report-m6.md)
 - [P3 点阵屏技术报告](docs/technical-report-p3.md)
 - [v0.2.0-m6 发布说明](docs/announcement-v0.2.0-m6.md)
+- [v1.0.0 发布说明](docs/announcement-v1.0.0.md)
 - [MCP 使用指南](docs/mcp.md)
 - [LSP 语言服务](docs/lsp.md)
 - [v0.2.0-m5a 发布说明](docs/announcement-v0.2.0-m5a.md)

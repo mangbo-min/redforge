@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "redforge-cli"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "redforge-core",
  "serde",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "redforge-core"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "flate2",
  "serde",
