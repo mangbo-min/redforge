@@ -168,7 +168,7 @@ cargo run -p redforge-core --example physical_fanout   -- ..\redstone-harness\sc
 | 官方 1.20.4 服务端 | 自动生成 `xor1` / `parity3` / `full_adder` | **4/4 · 8/8 · 8/8** |
 | 官方 1.20.4 服务端 | NAND 单元 4 种输入组合 | **4/4** |
 | 官方 1.20.4 服务端 | QC / 更新顺序 / 0-tick / 烧毁 / 锁存 | **16/16** |
-| MCHPRS v0.5.3 | 22 个 spec（20 正例 + 2 负例） | **22/22 符合预期** |
+| MCHPRS v0.5.3 | 阶段 3 全量回归 34 个 spec（32 正例 + 2 负例） | **30/30 可执行符合预期**；4 个超 512 格 plot 显式 `SKIP`（交官方 1.20.4，见 [ADR-0013](docs/adr/0013-harness-full-regression.md)） |
 
 细节见 [M3-b 技术报告](docs/technical-report-m3b.md)、
 [M3-c 技术报告](docs/technical-report-m3c.md) 与 [M4 技术报告](docs/technical-report-m4.md)，
@@ -346,9 +346,11 @@ node vanilla\run_vanilla_spec.js specs\auto_add8.json --base 7000,80,3000  # 8 �
 
 两版 schematic 都由 `physical_from_dsl` 用默认 `auto` 布局直接生成（3 位
 431×4×18、6 300 方块；4 位 791×4×46、15 961 方块）。两块板都宽于 MCHPRS 的
-512 格 plot，所以最终裁决在官方服完成；离线 `vanilla/sim_strict.js` 也给出
-64/64 与 256/256。构建期会跑 `grid.verify()`：连通但结构非法（例如红石线贴住
-被强充能的石头、中继器互相锁定）的板子会直接判失败并换配置重布，不会导出。
+512 格 plot（另两块越界板是 `deco45` 751 宽与 `seven_seg` 687 宽），所以
+`redstone-harness` 全量回归对这四个 spec 显式输出 `SKIP`（不计 PASS/FAIL），
+最终裁决在官方服完成；离线 `vanilla/sim_strict.js` 也给出 64/64 与 256/256。
+构建期会跑 `grid.verify()`：连通但结构非法（例如红石线贴住被强充能的石头、
+中继器互相锁定）的板子会直接判失败并换配置重布，不会导出。
 
 译码器与七段译码器的真机验收（官方 1.20.4，RCON）：
 
@@ -640,7 +642,7 @@ redforge lsp --dir C:\path\to\project
 | P3 点阵屏 CLI / MCP 入口（`redforge dot_matrix` / `redforge_dot_matrix`） | ✅ |
 | P3 点阵屏 64 字符 8×8 字库（`RF8x8-64`，6 位索引，8×8 / 16×16） | ✅（可选 `--text` / `text` 文本时序用例） |
 | MCP Server（stdio）与 AI 工具集 | ✅（M6） |
-| LSP 实时诊断 + 补全 + 跳转/引用/重命名/格式化 | ✅（M1-d，基于已打开文件的词法索引） |
+| LSP 实时诊断 + 补全 + 跳转/引用/重命名/格式化 | ✅（M1-d；v1.0 阶段 4 补齐 `function`/`integer`/`genvar`/标准单元/`@redstone` 补全与扁平索引） |
 | `cell` 标准单元实例化（`rs_not` … `rs_dff`） | ✅（v1.0，显式单元 ID） |
 | 编译期 `for` 循环（模块级 / 过程块 / 函数体） | ✅（v1.0，常量边界 ≤4096 次） |
 | 组合函数 `function` 与调用内联 | ✅（v1.0，禁递归/时序） |
@@ -666,7 +668,8 @@ CI 执行：`cargo fmt --check` → `cargo clippy -D warnings` → `cargo test`�
 `redstone-harness` 另有两层验证：
 
 ```powershell
-# MCHPRS 快速回归（含 2 个负例，防止“只会 PASS”的假 harness）
+# MCHPRS 快速回归：30 个可执行 spec 全部符合预期（含 2 个负例，防止“只会 PASS”
+# 的假 harness）；4 个超过 512 格 plot 的板卡显式 SKIP 并交官方 1.20.4
 node run_all.js
 node run_spec.js specs/register1.json
 node run_spec.js specs/counter1.json
@@ -725,6 +728,19 @@ node vanilla\features.js
 - [x] P3 点阵屏（8×8 扩展）：3 位同步二进制扫描 + 低两位 2→4 预译码 +
       最高位 `disp_en` 门控，复用 16×16 分半布局核心与消隐链，MCHPRS 与
       官方 1.20.4 均 2/2（271×4×341、34 617 方块、104 条网络，每步 400 tick）
+- [x] P3 点阵屏 64 字符 8×8 字库 `RF8x8-64`：8×8 每页 1 字、16×16 每页 4 字、
+      4×4 不支持，可选 `--text` / `text` 文本时序用例（[ADR-0010](docs/adr/0010-dot-matrix.md)）
+- [x] v1.0 阶段 0–1：冻结点阵屏九份基线（[ADR-0011](docs/adr/0011-dsl-control-flow-and-cells.md)）；
+      编译期 `for`、组合函数 `function`、`cell rs_*` 标准单元、`@redstone` 模块属性
+- [x] v1.0 阶段 2：常量源独立夹具（修复与 `Input(0)` 短接）与时序网表协商布线兜底
+      （[ADR-0012](docs/adr/0012-routing-boundary-fixes.md)）
+- [x] v1.0 阶段 3：`redstone-harness` 全量回归改造——MCHPRS 512 格 plot 越界自动检测与
+      显式 `SKIP`、持久化 plot 清理、`run_spec.js` 拒绝越界（退出码 2）并等待
+      `/radvance` 服务器确认；30/30 可执行 spec 符合预期，4 个越界板卡交官方 1.20.4
+      （[ADR-0013](docs/adr/0013-harness-full-regression.md)）
+- [x] v1.0 阶段 4：LSP/Studio 同步 v1.0 语法（`function`/`integer`/`genvar`/标准单元/
+      `@redstone` 补全与索引），MCP/入门指南/文档更新
+- [ ] v1.0 阶段 5：发布 `v1.0.0` 与官方 1.20.4 最终验收
 
 ## 设计文档
 
@@ -748,6 +764,8 @@ node vanilla\features.js
 - [ADR-0009 LSP Server](docs/adr/0009-lsp-server.md)
 - [ADR-0010 P3 点阵屏](docs/adr/0010-dot-matrix.md)
 - [ADR-0011 v1.0 DSL 前端：`for` / 函数 / 标准单元 / `@redstone`](docs/adr/0011-dsl-control-flow-and-cells.md)
+- [ADR-0012 布线边界修复：常量源夹具与时序网表协商兜底](docs/adr/0012-routing-boundary-fixes.md)
+- [ADR-0013 harness 全量回归：512 格 plot 越界显式 SKIP、持久化 plot 清理与 `/radvance` 确认](docs/adr/0013-harness-full-regression.md)
 - [架构决策记录](docs/adr/)
 - 完整方案书见桌面 `红石专用代码编辑器开发方案书_v1.0.docx`
 
