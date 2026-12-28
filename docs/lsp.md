@@ -48,9 +48,9 @@ vim.lsp.start({
 | `initialize` / `shutdown` | ✅ |
 | `textDocument/didOpen` / `didChange` / `didSave` / `didClose` | ✅ |
 | `textDocument/publishDiagnostics` | ✅ 实时代码错误与警告 |
-| `textDocument/completion` | ✅ 关键字 + 模块名 + 当前文件声明的信号 |
-| `textDocument/definition` | ✅ 模块、端口、实例、信号，可跨已打开文件 |
-| `textDocument/references` | ✅ 模块、端口、实例、信号（端口键会关联实例实参） |
+| `textDocument/completion` | ✅ 关键字 + 标准单元 + `@redstone` + 模块名 + 当前文件声明的信号/函数/循环变量 |
+| `textDocument/definition` | ✅ 模块、端口、实例、信号、函数与函数参数、`integer`/`genvar` 循环变量，可跨已打开文件 |
+| `textDocument/references` | ✅ 模块、端口、实例、信号、函数、循环变量（端口键会关联实例实参） |
 | `textDocument/prepareRename` / `rename` | ✅ 同作用域重命名，拒绝非法标识符与作用域内重名 |
 | `textDocument/formatting` | ✅ 按花括号层级缩进，支持空格或 Tab 选项 |
 
@@ -84,8 +84,27 @@ Content-Length: 91\r\n\r\n
 ```
 
 仓库没有内置 LSP 客户端；`crates/cli/src/lsp.rs` 的单元测试覆盖了初始化、
-诊断推送与 UTF-16 列换算、补全、定义跳转（含跨文件端口与实参端口键）、引用查找、
-重命名及冲突/关键字拒绝、格式化、URI 路径解码和消息编解码。
+诊断推送与 UTF-16 列换算、补全（含 v1.0 关键字、标准单元与 `@redstone`）、
+定义跳转（含跨文件端口与实参端口键）、引用查找、重命名及冲突/关键字拒绝、
+函数与 `integer`/`genvar` 循环变量的定义与重命名、格式化、URI 路径解码和消息编解码。
+
+## v1.0 语法支持
+
+补全关键字与 `redforge-core` 词法器保持一致：`module`、`input`、`output`、`wire`、
+`reg`、`assign`、`always`、`posedge`、`negedge`、`or`、`and`、`not`、`xor`、`if`、
+`else`、`case`、`default`、`for`、`cell`、`signed`、`function`、`integer`、`genvar`。
+补全还会提供 9 个内置标准单元 ID（`rs_not`、`rs_buf`、`rs_and2`、`rs_or2`、
+`rs_xor2`、`rs_nand2`、`rs_nor2`、`rs_mux2`、`rs_dff`）和模块属性 `@redstone`
+（触发字符包含 `@`）。
+
+词法索引会把以下声明登记为模块内符号，供定义跳转、引用查找和重命名使用：
+
+- `function [hi:lo] name(input [hi:lo] p, ...) { ... }` 的函数名和参数；函数体里
+  给函数名赋值的返回变量按函数名引用处理；
+- `integer i, j;` / `genvar i;` 以及 `for (integer i = 0; ...)` 里的循环变量。
+
+函数与循环变量按模块级**扁平**符号处理：索引不做函数作用域隔离，函数内局部
+变量（在函数体内声明的 `reg`/`wire`/`integer`）也归到所在模块。
 
 ## 边界
 
@@ -95,6 +114,8 @@ Content-Length: 91\r\n\r\n
   未解析端口键保留并提示；
 - 重命名只检查同一模块内的信号重名、同一模块内的实例重名以及模块重名，不检查
   跨模块端口映射改名后的连带影响，也不重命名端口声明本身在被实例化模块里的连接；
+- 函数名、函数参数与循环变量是模块级扁平符号，函数作用域内的同名局部变量在
+  索引里会并到一起，跨函数/循环的同名局部变量也可能被一起重命名；
 - 格式化只按花括号深度调整行首缩进并统一行尾换行，不重排表达式、不拆分长行，
   块注释与字符串内的花括号会被忽略；
 - 补全是基于声明的粗粒度扫描，不区分作用域，也不会过滤与上下文无关的关键字；

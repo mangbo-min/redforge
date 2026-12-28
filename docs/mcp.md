@@ -121,7 +121,7 @@ release 下 8×8 构建约 7 秒、16×16 约 18 秒。
 
 推荐让 AI 按这个顺序走：
 
-1. `redforge_docs` 读 `beginner`，确认运算符和语法；
+1. `redforge_docs` 读 `beginner`，确认运算符和 v1.0 语法（编译期 `for`、组合函数 `function`、`cell` 模块/`rs_*` 标准单元、`@redstone(style/output/layout)` 模块属性）以及点阵屏 64 字符字库 `RF8x8-64` 的 `text` 用法；
 2. `redforge_write_file` 写 `.rf`；
 3. `redforge_check` 编译，按 `diags` 里的 `file/line/col` 修；
 4. 组合逻辑用 `redforge_eval` 验证真值；时序逻辑用 `redforge_wave`；
@@ -155,6 +155,9 @@ MCP 是行分隔的 JSON-RPC，可以直接用管道测试：
 - 文件读写限制在工程根目录内，只接受 `.rf`；`.schem` 只能写到工程内；
 - `redforge_harness` 只调用固定的 `node vanilla/run_vanilla_spec.js`，不执行任意命令；
 - harness 需要外部已启动的 MCHPRS / 官方 1.20.4 服务端，MCP 不负责启停游戏；
+- MCHPRS 是 512×512 plot 的快速回归环境，超过边界的宽板（`auto_add3` / `auto_add4` /
+  `auto_deco45` / `auto_seven_seg`）在 MCHPRS 全量回归里显式 `SKIP`；`redforge_harness`
+  调的官方 1.20.4 服务端没有这个限制，是最终裁决；
 - MCP 不包含大模型本身，AI 能力由客户端提供；
 - HTTP/SSE、远程鉴权和并发调度不在 M6 范围，如需要应另立 ADR。
 

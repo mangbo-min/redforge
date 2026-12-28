@@ -180,9 +180,10 @@ a–g 数码管。先用拉杆逐段点亮，确认灯位和接线，再接译�
 redforge physical examples/seven_seg_kit.rf -o seven_seg_kit.schem
 ```
 
-完整的 `seven_seg.rf` 译码器在 Studio 里可以直接预览数字；但它的物理板子目前还
-构建不出来（155 个位级门会让现有路由器在端口附近失败），所以实体七段布局只对
-`seven_seg_kit.rf` 这类小设计自动启用。想动手玩实体灯，先用套件例子。
+完整的 `seven_seg.rf` 译码器在 Studio 里可以直接预览数字，物理板子也能由默认
+`auto` 布局布通（151 个门、687×4×146），并在官方 1.20.4 上 16/16 通过。因为
+板子比 MCHPRS 的 512 格 plot 宽，全量回归会把它列为 `SKIP`；想动手玩实体灯，
+仍建议先用套件例子。
 
 ## 8. 时序：记住上一个状态
 
@@ -258,7 +259,65 @@ redforge report examples/multi --top ripple_add2
 Studio 左侧「工程文件」会列出所有 `.rf`，可以同时打开多个标签；诊断会标出
 `文件:行:列`，点击自动切换文件。完整例子见 `examples/multi/`。
 
-## 11. 从代码到红石
+## 11. 进阶写法：循环、函数与标准单元（v1.0）
+
+### 11.1 编译期 `for` 循环
+
+同样的连线要写很多遍时，用 `for` 让编译器展开：
+
+```verilog
+genvar i; // 也可以写 integer i
+for (i = 0; i < 8; i = i + 1) {
+  assign y[i] = a[i] ^ b[i];
+}
+```
+
+`for` 在编译期展开，循环边界必须是常量，最多展开 4096 次；循环变量不能和已有
+信号重名。
+
+### 11.2 组合函数 `function`
+
+把常用表达式包成函数，调用处会内联展开：
+
+```verilog
+function [3:0] add4(input [3:0] x, input [3:0] z) {
+  add4 = x + z;
+}
+assign sum = add4(a, b);
+```
+
+函数只能写组合逻辑（用 `=`，不能写 `<=` 或时钟），不能递归；函数名就是返回值。
+
+### 11.3 标准单元 `cell`
+
+除了 `cell 模块名 实例名(...)`，还可以直接选内置标准单元（`rs_not`、`rs_buf`、
+`rs_and2`、`rs_or2`、`rs_xor2`、`rs_nand2`、`rs_nor2`、`rs_mux2`、`rs_dff`）：
+
+```verilog
+cell rs_nand2 u(.a(a), .b(b), .y(y));
+```
+
+### 11.4 模块属性 `@redstone`
+
+在 `module` 前加一行，控制物理构建的偏好：
+
+```verilog
+@redstone(style = "compact", output = "lamp", layout = "auto")
+module my_logic(input a, input b, output y) {
+  assign y = a and b;
+}
+```
+
+属性值写错会给出 `W3010` / `W3011` 警告并被忽略，不影响编译。
+
+### 11.5 点阵屏与内置字库（P3）
+
+Studio 顶部「点阵屏」、命令行或 MCP 可以直接生成 4×4 / 8×8 / 16×16 单色点阵屏。
+8×8 / 16×16 可以附带一段文字（`--text "HI"`），用内置 64 字符 8×8 字库
+`RF8x8-64`（ASCII `0x20..=0x5F`，小写自动转大写，最多 32 字符）生成逐页字形
+验收用例；4×4 屏太小，不支持字库。
+
+## 12. 从代码到红石
 
 1. 在 Studio 里编译，确认「诊断」为空；
 2. 点「I/O」，填输入、点“求值”，确认输出符合预期；
@@ -274,7 +333,7 @@ Studio 左侧「工程文件」会列出所有 `.rf`，可以同时打开多个�
 redforge physical examples/xor1.rf -o xor1.schem
 ```
 
-## 12. 让 AI 一起写（MCP）
+## 13. 让 AI 一起写（MCP）
 
 RedForge 自带一个 MCP Server。配好之后，AI 客户端可以直接调用编译器，而不是
 “猜”代码能不能过：
@@ -287,7 +346,7 @@ redforge mcp --dir .
 用 `redforge_eval` / `redforge_wave` 验证、用 `redforge_physical` 导出。
 完整配置和工具列表见 [MCP 使用指南](mcp.md)。
 
-## 13. 小练习
+## 14. 小练习
 
 1. 把第 2 节的 `and` 改成 `or`，观察输出变化。
 2. 用真值表生成器做一个“三输入多数表决”电路（三个里至少两个为 1 才输出 1）。

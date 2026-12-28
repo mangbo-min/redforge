@@ -17,11 +17,23 @@ use redforge_core::diag::Level;
 use redforge_core::lexer::{lex, Kw, TokKind, Token};
 use redforge_core::project::{self, ProjectFile};
 
+/// DSL 关键字，与 `redforge_core::lexer::Kw::parse_kw` 保持一致。
+/// DSL keywords, kept in sync with `redforge_core::lexer::Kw::parse_kw`.
 const KEYWORDS: &[&str] = &[
     "module", "input", "output", "wire", "reg", "assign", "always", "posedge", "negedge", "or",
-    "and", "not", "xor", "if", "else", "case", "endcase", "default", "begin", "end", "initial",
-    "for", "cell", "signed",
+    "and", "not", "xor", "if", "else", "case", "default", "for", "cell", "signed", "function",
+    "integer", "genvar",
 ];
+
+/// 内置标准单元 ID（`cell rs_and2 u(...)` 的单元类型）。
+/// Built-in standard-cell IDs accepted as the type in `cell <id> <inst>(...)`.
+const STANDARD_CELLS: &[&str] = &[
+    "rs_not", "rs_buf", "rs_and2", "rs_or2", "rs_xor2", "rs_nand2", "rs_nor2", "rs_mux2", "rs_dff",
+];
+
+/// 模块级属性（`@redstone(style = ...)`）。
+/// Module-level attributes accepted before `module`.
+const MODULE_ATTRS: &[&str] = &["@redstone"];
 
 struct Document {
     uri: String,
@@ -250,6 +262,32 @@ impl Index {
                 self.scan_cell(doc, tokens, lines, module, i);
                 continue;
             }
+            if is_kw(&tokens[*i], Kw::Function) {
+                self.scan_function(doc, tokens, lines, module, i);
+                continue;
+            }
+            if is_kw(&tokens[*i], Kw::Integer) || is_kw(&tokens[*i], Kw::Genvar) {
+                // `integer i, j;` / `genvar i;` 与 `for (integer i = 0; ...)`：
+                // 循环变量是编译期声明，不是信号引用。
+                *i += 1;
+                while let Some((name, loc)) = ident_at(tokens, *i, lines, doc) {
+                    self.add_local(module, &name, &loc, false);
+                    self.occurrences.push(Occurrence {
+                        kind: OccKind::LocalDecl,
+                        name,
+                        module: module.to_string(),
+                        cell_ty: None,
+                        loc,
+                    });
+                    *i += 1;
+                    if *i < tokens.len() && is_punct(&tokens[*i], ",") {
+                        *i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                continue;
+            }
             if is_kw(&tokens[*i], Kw::Wire) || is_kw(&tokens[*i], Kw::Reg) {
                 *i += 1;
                 if *i < tokens.len() && is_punct(&tokens[*i], "[") {
@@ -290,6 +328,63 @@ impl Index {
             }
             *i += 1;
         }
+    }
+
+    /// 扫描组合函数签名：`function [hi:lo] name(input [hi:lo] p, ...) { ... }`。
+    /// 函数名与参数登记为模块级扁平符号（词法索引不做函数作用域隔离）；
+    /// 函数体仍由 `scan_body` 按通用规则继续扫描，函数名作为返回变量按普通引用处理。
+    fn scan_function(
+        &mut self,
+        doc: &Document,
+        tokens: &[Token],
+        lines: &[&str],
+        module: &str,
+        i: &mut usize,
+    ) {
+        *i += 1; // function
+        if *i < tokens.len() && is_punct(&tokens[*i], "[") {
+            *i = skip_balanced(tokens, *i, "[", "]");
+        }
+        if let Some((name, loc)) = ident_at(tokens, *i, lines, doc) {
+            self.add_local(module, &name, &loc, false);
+            self.occurrences.push(Occurrence {
+                kind: OccKind::LocalDecl,
+                name,
+                module: module.to_string(),
+                cell_ty: None,
+                loc,
+            });
+            *i += 1;
+        }
+        if *i >= tokens.len() || !is_punct(&tokens[*i], "(") {
+            return;
+        }
+        let end = skip_balanced(tokens, *i, "(", ")");
+        *i += 1;
+        while *i < end && *i < tokens.len() {
+            if is_kw(&tokens[*i], Kw::Input) {
+                *i += 1;
+                if *i < end && is_punct(&tokens[*i], "[") {
+                    *i = skip_balanced(tokens, *i, "[", "]");
+                }
+                if *i < end {
+                    if let Some((pname, ploc)) = ident_at(tokens, *i, lines, doc) {
+                        self.add_local(module, &pname, &ploc, false);
+                        self.occurrences.push(Occurrence {
+                            kind: OccKind::LocalDecl,
+                            name: pname,
+                            module: module.to_string(),
+                            cell_ty: None,
+                            loc: ploc,
+                        });
+                    }
+                    *i += 1;
+                }
+                continue;
+            }
+            *i += 1;
+        }
+        *i = end;
     }
 
     fn scan_cell(
@@ -399,7 +494,7 @@ impl Server {
                 json!({
                     "capabilities": {
                         "textDocumentSync": 1,
-                        "completionProvider": { "triggerCharacters": [" ", ".", "["] },
+                        "completionProvider": { "triggerCharacters": [" ", ".", "[", "@"] },
                         "definitionProvider": true,
                         "referencesProvider": true,
                         "renameProvider": { "prepareProvider": true },
@@ -619,6 +714,12 @@ impl Server {
                 names.push((label, kind));
             }
         };
+        for attr in MODULE_ATTRS {
+            add((*attr).to_string(), 14);
+        }
+        for cell in STANDARD_CELLS {
+            add((*cell).to_string(), 9);
+        }
         let mut modules: Vec<String> = index.modules.keys().cloned().collect();
         modules.sort();
         for module in modules {
@@ -1365,6 +1466,69 @@ mod tests {
         assert!(labels.contains(&"module"));
         assert!(labels.contains(&"start"));
         assert!(labels.contains(&"done"));
+        assert!(labels.contains(&"function"));
+        assert!(labels.contains(&"integer"));
+        assert!(labels.contains(&"genvar"));
+        assert!(labels.contains(&"cell"));
+        assert!(labels.contains(&"@redstone"));
+        for cell in [
+            "rs_not", "rs_buf", "rs_and2", "rs_or2", "rs_xor2", "rs_nand2", "rs_nor2", "rs_mux2",
+            "rs_dff",
+        ] {
+            assert!(labels.contains(&cell), "completion should offer {cell}");
+        }
+    }
+
+    #[test]
+    fn definition_and_rename_cover_functions_and_loop_variables() {
+        let mut server = server();
+        let uri = "file:///tmp/f.rf";
+        server.upsert(
+            uri,
+            "module m(input [3:0] a, input [3:0] b, output [3:0] y) {\n  function [3:0] add4(input [3:0] x, input [3:0] z) {\n    add4 = x + z;\n  }\n  wire [3:0] p;\n  assign p = add4(a, b);\n  genvar i;\n  for (i = 0; i < 4; i = i + 1) {\n    assign y[i] = p[i];\n  }\n}\n",
+        );
+        // 函数调用 `add4` 与函数体里的返回变量都跳转到函数声明。
+        let call = server.handle(&request("textDocument/definition", pos(uri, 5, 14)));
+        assert_eq!(call[0]["result"]["uri"], uri);
+        assert_eq!(call[0]["result"]["range"]["start"]["line"], 1);
+        assert_eq!(call[0]["result"]["range"]["start"]["character"], 17);
+        let ret = server.handle(&request("textDocument/definition", pos(uri, 2, 5)));
+        assert_eq!(ret[0]["result"]["range"]["start"]["line"], 1);
+        assert_eq!(ret[0]["result"]["range"]["start"]["character"], 17);
+
+        // 参数 `x` 的使用跳转到函数参数声明。
+        let param = server.handle(&request("textDocument/definition", pos(uri, 2, 11)));
+        assert_eq!(param[0]["result"]["range"]["start"]["line"], 1);
+        assert_eq!(param[0]["result"]["range"]["start"]["character"], 34);
+
+        // 重命名函数覆盖声明、返回赋值与调用点。
+        let renamed = server.handle(&request(
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": 1, "character": 18 },
+                "newName": "sum4"
+            }),
+        ));
+        let edits = renamed[0]["result"]["changes"][uri].as_array().unwrap();
+        assert_eq!(edits.len(), 3);
+        assert!(edits.iter().all(|edit| edit["newText"] == "sum4"));
+
+        // 循环变量 `i` 声明 + for 头/循环体内的引用都可跳转并重命名。
+        let loop_def = server.handle(&request("textDocument/definition", pos(uri, 8, 13)));
+        assert_eq!(loop_def[0]["result"]["range"]["start"]["line"], 6);
+        assert_eq!(loop_def[0]["result"]["range"]["start"]["character"], 9);
+        let loop_rename = server.handle(&request(
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": 6, "character": 9 },
+                "newName": "idx"
+            }),
+        ));
+        let loop_edits = loop_rename[0]["result"]["changes"][uri].as_array().unwrap();
+        assert_eq!(loop_edits.len(), 7);
+        assert!(loop_edits.iter().all(|edit| edit["newText"] == "idx"));
     }
 
     #[test]

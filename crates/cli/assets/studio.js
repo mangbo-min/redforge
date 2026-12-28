@@ -89,13 +89,17 @@ const STARTER = `module xor_demo(
 }
 `
 
+// 与 redforge-core 词法器保持一致（函数体用 `{}`，没有 endfunction/begin/end）。
 const KEYWORDS = new Set([
-  'module', 'input', 'output', 'inout', 'reg', 'wire', 'assign', 'always',
-  'posedge', 'negedge', 'begin', 'end', 'if', 'else', 'case', 'default',
-  'endcase', 'for', 'while', 'repeat', 'initial', 'parameter', 'localparam',
-  'function', 'endfunction', 'task', 'endtask', 'generate', 'endgenerate',
-  'integer', 'logic', 'signed', 'unsigned', 'true', 'false',
-  'and', 'or', 'xor', 'not',
+  'module', 'input', 'output', 'wire', 'reg', 'assign', 'always',
+  'posedge', 'negedge', 'or', 'and', 'not', 'xor', 'if', 'else', 'case',
+  'default', 'for', 'cell', 'signed', 'function', 'integer', 'genvar',
+])
+
+// 内置标准单元 ID（`cell rs_and2 u(...)`）。
+const STANDARD_CELLS = new Set([
+  'rs_not', 'rs_buf', 'rs_and2', 'rs_or2', 'rs_xor2', 'rs_nand2', 'rs_nor2',
+  'rs_mux2', 'rs_dff',
 ])
 
 const COLORS = {
@@ -169,6 +173,13 @@ function highlight(source) {
       i = j
       continue
     }
+    // `@redstone(...)` module attribute keyword.
+    if (ch === '@' && source.startsWith('@redstone', i) &&
+        !/[A-Za-z0-9_$]/.test(source[i + 9] || '')) {
+      html += '<span class="tok-key">@redstone</span>'
+      i += 9
+      continue
+    }
     NUM_RE.lastIndex = i
     const number = NUM_RE.exec(source)
     if (number) {
@@ -180,7 +191,7 @@ function highlight(source) {
     const word = WORD_RE.exec(source)
     if (word) {
       const text = word[0]
-      html += KEYWORDS.has(text)
+      html += KEYWORDS.has(text) || STANDARD_CELLS.has(text)
         ? `<span class="tok-key">${text}</span>`
         : escapeHtml(text)
       i += text.length
