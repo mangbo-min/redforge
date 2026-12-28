@@ -2,7 +2,8 @@
 
 本目录提供一套**可直接放到 Linux VPS 上运行**的 RedForge Studio 试点部署：
 Docker 构建、Caddy 自动 HTTPS、Basic Auth 登录保护、持久化工作区、备份与升级/
-排障步骤。主仓库版本为 v1.0.0 及以上即可。
+排障步骤。部署包位于 `main` 分支（应用代码与 v1.0.0 相同；v1.0.0 标签本身早于
+本部署目录提交，克隆/拉取时请使用 `main`）。
 
 > English summary: this directory is a self-hosted pilot kit for RedForge Studio.
 > Mode A (`setup.sh` + `docker-compose.yml`) is a one-command deployment for a
@@ -197,12 +198,15 @@ docker compose up -d
 
 ```bash
 cd /path/to/redforge
-git fetch --tags
-git checkout v1.0.0        # 或更新的发布标签
+git checkout main
+git pull --ff-only
 cd deploy
 docker compose up -d --build --remove-orphans   # 方案 A
 # 方案 B：docker compose -f docker-compose.behind-proxy.yml up -d --build
 ```
+
+部署包在 v1.0.0 标签之后才加入 `main`；后续若发布包含 `deploy/` 的新标签，也可
+改为检出该标签。
 
 数据卷保留；`Caddyfile.generated` 和证书卷保留。升级后建议重跑一次健康检查。
 
